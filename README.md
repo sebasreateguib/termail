@@ -131,10 +131,21 @@ enum Auth {
 
 ---
 
+## Iniciar sesión
+
+```sh
+cargo run -- login tu@gmail.com   # pide la contraseña de aplicación (no se muestra)
+cargo run -- logout               # borra la contraseña del llavero
+```
+
+`login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
+
 ## Desarrollo
 
 ```sh
-cargo run
+cargo run                    # interfaz con datos de prueba
+cargo test                    # pruebas
+cargo test -- --ignored       # además, las que usan red y el llavero
 ```
 
 Requiere Rust 1.85 o superior (edición 2024).

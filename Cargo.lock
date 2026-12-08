@@ -2592,6 +2592,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "unicode-width",
+ "webpki-roots",
 ]
 
 [[package]]

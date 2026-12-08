@@ -1,8 +1,12 @@
 mod app;
 mod backend;
+mod credentials;
 mod fuzzy;
+mod imap;
+mod login;
 mod mock;
 mod model;
+mod provider;
 mod snapshot;
 mod theme;
 mod ui;
@@ -18,8 +22,11 @@ use backend::Mailbox;
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--snapshot") {
-        return snapshot::run(&args[2..]);
+    match args.get(1).map(String::as_str) {
+        Some("--snapshot") => return snapshot::run(&args[2..]),
+        Some("login") => return login::run(&args[2..]),
+        Some("logout") => return login::logout(),
+        _ => {}
     }
 
     // Mientras no haya backend IMAP, la interfaz se alimenta con datos de prueba.

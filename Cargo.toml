@@ -13,3 +13,4 @@ ratatui = "0.30.2"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = "0.26.6"
 unicode-width = "0.2"
+webpki-roots = "1"
