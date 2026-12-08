@@ -1,0 +1,140 @@
+# termail
+
+Un cliente de correo para la terminal, escrito en Rust.
+
+termail quiere ser **el lazygit del correo**: fácil de usar desde el primer minuto, con búsqueda instantánea, herramientas para vaciar la bandeja de entrada e imágenes de verdad dentro de la terminal.
+
+> 🚧 **Estado:** en desarrollo inicial. Todavía no es usable.
+
+---
+
+## Cómo funciona
+
+termail usa los protocolos estándar del correo, así que no depende de la API de ningún proveedor:
+
+```
+termail ──IMAP──▶ servidor IMAP (puerto 993, TLS)   → leer y organizar
+termail ──SMTP──▶ servidor SMTP (puerto 465, TLS)   → enviar
+```
+
+Para iniciar sesión se usa una **contraseña de aplicación**, que se guarda en el llavero del sistema (en macOS, Keychain) y nunca en un archivo de texto.
+
+### Proveedores
+
+| Proveedor | Soporte | Notas |
+|---|---|---|
+| Gmail | ✅ Contraseña de aplicación | Requiere la verificación en dos pasos activada |
+| iCloud | ✅ Contraseña de aplicación | Se genera en appleid.apple.com |
+| Fastmail | ✅ Contraseña de aplicación | |
+| Yahoo | ✅ Contraseña de aplicación | |
+| Zoho, GMX, servidores propios | ✅ Usuario y contraseña | |
+| Proton Mail | ⚠️ A través de Proton Bridge | |
+| Outlook / Microsoft 365 | 🔜 Más adelante | Microsoft exige OAuth2 (XOAUTH2) |
+
+---
+
+## Librerías
+
+### Base
+
+| Crate | Para qué |
+|---|---|
+| `tokio` | Runtime async: ejecuta las tareas de red sin bloquear la interfaz |
+| `async-imap` | Leer y organizar correo (IMAP) |
+| `tokio-rustls` | La conexión TLS que necesita `async-imap` |
+| `lettre` | Enviar correo (SMTP), adjuntos incluidos |
+| `mail-parser` | Separar el mensaje MIME en texto, HTML y adjuntos para mostrarlo |
+| `ratatui` + `crossterm` | Dibujar la interfaz en la terminal y leer el teclado |
+| `keyring` | Guardar la contraseña de aplicación en el llavero del sistema, no en un archivo de texto |
+
+### Previstas para las funcionalidades
+
+Se añadirán cuando se implemente cada funcionalidad:
+
+| Crate | Para qué |
+|---|---|
+| `rusqlite` (con FTS5) | Caché local de los correos y búsqueda de texto completo |
+| `ratatui-image` | Mostrar imágenes dentro de la interfaz |
+| `image` | Decodificar imágenes, incluidos los fotogramas de los GIF animados |
+| `mime_guess` | Deducir el tipo de un adjunto por su extensión |
+
+---
+
+## Funcionalidades
+
+### 🔎 1. Búsqueda instantánea, con todo guardado en local
+
+- Todos los correos se guardan en una base de datos **SQLite** local con búsqueda de texto completo (**FTS5**).
+- Las búsquedas tardan milisegundos y funcionan **sin conexión**.
+- Los resultados se filtran mientras escribes, al estilo **fzf**.
+- No hace falta montar notmuch ni un programa de sincronización aparte: viene incluido.
+
+### 🧹 2. Herramientas para ordenar la bandeja
+
+- **Darse de baja de newsletters en bloque:** una vista que agrupa los boletines por remitente ("Amazon: 342 correos, LinkedIn: 128…") y te da de baja con una tecla, usando la cabecera estándar `List-Unsubscribe`.
+- **Filtro de remitentes nuevos:** los correos de gente que nunca te ha escrito van a una bandeja aparte, y tú decides si los aceptas o los bloqueas.
+- **Deshacer envío:** unos segundos de espera antes de enviar de verdad, con una tecla para cancelar.
+- **Posponer correos:** *más adelante*.
+
+### 🖼️ 3. Imágenes y HTML de verdad en la terminal
+
+- **Imágenes dentro del lector:** fotos adjuntas e imágenes del cuerpo del correo, sin abrir otro programa.
+- **GIFs animados:** se reproducen fotograma a fotograma dentro de la terminal.
+- **Visor de HTML propio:** respeta tablas, negritas y enlaces numerados, para que las newsletters se vean bien en vez del texto plano roto que da `w3m`/`lynx`.
+
+Las imágenes se ven en las terminales con soporte gráfico: **Kitty, WezTerm, iTerm2, Ghostty** y las compatibles con **Sixel**. En las demás, se dibujan con caracteres de bloque (menos detalle, pero se ven).
+
+> **Sobre las "animaciones" de los correos:** casi todas son **GIFs animados**, y esos sí se reproducen. Las animaciones hechas con **CSS** o **JavaScript** no se pueden mostrar: la terminal no es un navegador, y los propios clientes de correo bloquean el JavaScript por seguridad. Lo que se muestra en su lugar es el estado final de la animación.
+
+### 🤖 4. IA opcional y privada (después de todo lo anterior)
+
+- Resumir hilos largos, proponer borradores de respuesta y buscar en lenguaje natural.
+- Que funcione con **modelos locales** (Ollama), para que tu correo no salga de tu equipo, o con una API externa solo si el usuario lo activa.
+
+---
+
+## Arquitectura
+
+La interfaz no habla directamente con IMAP ni con SMTP, sino con un trait `MailBackend`. Así se pueden añadir otros backends (por ejemplo, la Gmail API, o la autenticación OAuth2 para Outlook) sin tocar la interfaz.
+
+```
+┌──────────────┐     ┌──────────────┐     ┌──────────────────┐
+│ TUI          │────▶│ MailBackend  │────▶│ ImapBackend      │──▶ IMAP / SMTP
+│ (ratatui)    │     │ (trait)      │     │ (async-imap,     │
+└──────┬───────┘     └──────────────┘     │  lettre)         │
+       │                                  └──────────────────┘
+       ▼
+┌──────────────┐
+│ Caché local  │  SQLite + FTS5
+└──────────────┘
+```
+
+```rust
+enum Auth {
+    Password(String),          // Gmail, iCloud, Fastmail, Yahoo…
+    XOAuth2 { token: String }, // Outlook (más adelante)
+}
+```
+
+---
+
+## Hoja de ruta
+
+- [ ] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano.
+- [ ] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos.
+- [ ] **Fase 2, búsqueda:** caché en SQLite, sincronización y búsqueda instantánea.
+- [ ] **Fase 3, ordenar la bandeja:** baja de newsletters en bloque, filtro de remitentes nuevos, deshacer envío.
+- [ ] **Fase 4, visor:** imágenes, GIFs animados y visor de HTML.
+- [ ] **Fase 5:** posponer correos.
+- [ ] **Fase 6:** IA opcional.
+- [ ] **Más adelante:** OAuth2 para Outlook.
+
+---
+
+## Desarrollo
+
+```sh
+cargo run
+```
+
+Requiere Rust 1.85 o superior (edición 2024).
