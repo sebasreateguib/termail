@@ -3,17 +3,33 @@
 //! Nada de esto viene de un servidor: son correos inventados para ver cómo se
 //! ve la interfaz. Se usa mientras no haya una cuenta real configurada.
 
-use crate::backend::{MailBackend, Result};
+use jiff::civil::date;
+use jiff::tz::{Offset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
+
+use crate::backend::{MailBackend, Overview, Result};
 use crate::model::*;
 use crate::theme;
 
 const ACCOUNT: &str = "yo@ejemplo.com";
 
-/// Fecha de hoy en los datos de prueba.
-pub const TODAY: &str = "lunes 7 dic";
+/// Zona horaria de los datos de prueba: UTC-5, sin horario de verano.
+fn tz() -> TimeZone {
+    Offset::constant(-5).to_time_zone()
+}
+
+/// "Ahora" en los datos de prueba: lunes 7 de diciembre de 2026, 12:30.
+pub fn now() -> ZonedDateTime {
+    date(2026, 12, 7).at(12, 30, 0, 0).to_zoned_datetime(tz()).expect("fecha válida")
+}
+
+/// Un instante de los datos de prueba: mes, día, hora y minuto de 2026.
+fn at(month: i8, day: i8, hour: i8, minute: i8) -> Timestamp {
+    date(2026, month, day).at(hour, minute, 0, 0).to_zoned_datetime(tz()).expect("fecha válida").timestamp()
+}
 
 /// Correos recibidos cada día durante las últimas dos semanas (el último es hoy).
-pub const ACTIVITY: [u32; 14] = [12, 18, 9, 4, 3, 15, 22, 19, 11, 25, 17, 6, 8, 14];
+const ACTIVITY: [u32; 14] = [12, 18, 9, 4, 3, 15, 22, 19, 11, 25, 17, 6, 8, 14];
 
 #[allow(clippy::too_many_arguments)]
 fn mail(
@@ -22,7 +38,7 @@ fn mail(
     addr: String,
     subject: String,
     preview: String,
-    (time, date, group): (String, String, Group),
+    received_at: Timestamp,
     unread: bool,
     body: Vec<Block>,
 ) -> Email {
@@ -33,9 +49,7 @@ fn mail(
         to: ACCOUNT.to_string(),
         subject,
         preview,
-        time,
-        date,
-        group,
+        received_at,
         unread,
         starred: false,
         labels: vec![],
@@ -52,7 +66,6 @@ fn att(name: &str, size: &str) -> Attachment {
 pub fn emails() -> Vec<Email> {
     use Block::*;
     use Folder::*;
-    use Group::*;
 
     let mut v = Vec::new();
 
@@ -63,7 +76,7 @@ pub fn emails() -> Vec<Email> {
         "lucia@estudionorte.pe".into(),
         "Revisión del diseño de la landing".into(),
         "Te paso los cambios que comentamos ayer. Adjunto el PDF con la propuesta…".into(),
-        ("10:42".into(), "hoy, 10:42".into(), Today),
+        at(12, 7, 10, 42),
         true,
         vec![
             Text("¡Hola!".into()),
@@ -87,7 +100,7 @@ pub fn emails() -> Vec<Email> {
         "rosa.mendez@correo.pe".into(),
         "Fotos del viaje a Paracas".into(),
         "Hijito, mira qué lindo estuvo el atardecer. Te mando el video que grabó tu papá…".into(),
-        ("09:15".into(), "hoy, 09:15".into(), Today),
+        at(12, 7, 9, 15),
         true,
         vec![
             Text("Hijito, mira qué lindo estuvo el atardecer en Paracas. Tu papá lo grabó desde el malecón:".into()),
@@ -107,7 +120,7 @@ pub fn emails() -> Vec<Email> {
         "hola@oxidado.dev".into(),
         "#212: closures async, ratatui 0.30 y más".into(),
         "Esta semana: lo nuevo de ratatui, un repaso a las closures async y los crates…".into(),
-        ("08:00".into(), "hoy, 08:00".into(), Today),
+        at(12, 7, 8, 0),
         true,
         vec![
             Banner { title: "OXIDADO WEEKLY".into(), subtitle: "Edición #212 · Lo mejor de Rust en español".into(), color: theme::PEACH },
@@ -142,7 +155,7 @@ pub fn emails() -> Vec<Email> {
         "avisos@bancoandino.pe".into(),
         "Tu estado de cuenta de noviembre".into(),
         "Ya está disponible tu estado de cuenta. Fecha de pago: 15 de diciembre…".into(),
-        ("07:30".into(), "hoy, 07:30".into(), Today),
+        at(12, 7, 7, 30),
         false,
         vec![
             Text("Estimado cliente:".into()),
@@ -169,7 +182,7 @@ pub fn emails() -> Vec<Email> {
         "diego.rmz@correo.pe".into(),
         "Re: ¿Partido el sábado?".into(),
         "Confirmado, somos 9. Falta uno, ¿le dices a tu primo?".into(),
-        ("ayer".into(), "ayer, 21:08".into(), Yesterday),
+        at(12, 6, 21, 8),
         false,
         vec![
             Text("Confirmado, ya somos 9. Falta uno, ¿le dices a tu primo? La cancha está reservada de 4 a 6.".into()),
@@ -186,7 +199,7 @@ pub fn emails() -> Vec<Email> {
         "notificaciones@forja.dev".into(),
         "[termail] Nueva issue #12: soporte para Outlook".into(),
         "valeria-t abrió una issue: «¿Hay planes para soportar cuentas de Outlook?»".into(),
-        ("ayer".into(), "ayer, 18:30".into(), Yesterday),
+        at(12, 6, 18, 30),
         true,
         vec![
             Heading("#12 · Soporte para Outlook".into()),
@@ -205,7 +218,7 @@ pub fn emails() -> Vec<Email> {
         "ofertas@viajescondor.pe".into(),
         "Ofertas de diciembre: Cusco desde S/ 199".into(),
         "Escápate estas fiestas. Vuelos a Cusco, Arequipa y Huaraz con hasta 40% de descuento…".into(),
-        ("ayer".into(), "ayer, 11:02".into(), Yesterday),
+        at(12, 6, 11, 2),
         false,
         vec![
             Banner { title: "VIAJES CÓNDOR".into(), subtitle: "Ofertas de diciembre".into(), color: theme::TEAL },
@@ -232,7 +245,7 @@ pub fn emails() -> Vec<Email> {
         "andrea.salas@estudionorte.pe".into(),
         "Acta de la reunión del lunes".into(),
         "Adjunto el acta con los acuerdos y los responsables de cada tarea…".into(),
-        ("lun".into(), "lunes 30 nov, 16:45".into(), ThisWeek),
+        at(12, 4, 16, 45),
         false,
         vec![
             Text("Hola a todos:".into()),
@@ -255,7 +268,7 @@ pub fn emails() -> Vec<Email> {
         "pedidos@nimbus.pe".into(),
         "Tu pedido #48213 está en camino".into(),
         "Tu teclado mecánico salió del almacén. Llegará entre el 8 y el 9 de diciembre…".into(),
-        ("dom".into(), "domingo 29 nov, 12:10".into(), ThisWeek),
+        at(12, 3, 12, 10),
         false,
         vec![
             Heading("¡Tu pedido está en camino!".into()),
@@ -281,7 +294,7 @@ pub fn emails() -> Vec<Email> {
         "boletin@cafedev.io".into(),
         "Cómo diseñar una buena CLI, en 7 reglas".into(),
         "Las herramientas de terminal que más gente usa tienen algo en común…".into(),
-        ("sáb".into(), "sábado 28 nov, 09:00".into(), ThisWeek),
+        at(12, 5, 9, 0),
         false,
         vec![
             Banner { title: "CAFÉ DEV".into(), subtitle: "El boletín de los sábados".into(), color: theme::MAUVE },
@@ -304,7 +317,7 @@ pub fn emails() -> Vec<Email> {
         "carlos@mendoza.studio".into(),
         "Factura #0231: diseño de logo".into(),
         "Te envío la factura del diseño del logo de termail. ¡Gracias por la confianza!".into(),
-        ("3 dic".into(), "jueves 3 dic, 10:20".into(), Earlier),
+        at(11, 26, 10, 20),
         false,
         vec![
             Text("¡Hola!".into()),
@@ -323,7 +336,7 @@ pub fn emails() -> Vec<Email> {
         "valeria.t@correo.pe".into(),
         "Hola, te escribo por tu proyecto open source".into(),
         "Vi termail en Forja y me encantaría colaborar con el soporte para Outlook…".into(),
-        ("11:58".into(), "hoy, 11:58".into(), Today),
+        at(12, 7, 11, 58),
         true,
         vec![
             Text("¡Hola! Vi termail en Forja y me encantaría colaborar. Tengo experiencia con OAuth2 y Microsoft Entra, así que podría encargarme del soporte para Outlook.".into()),
@@ -337,7 +350,7 @@ pub fn emails() -> Vec<Email> {
         "martin@talentoremoto.io".into(),
         "Oportunidad: Rust developer, 100% remoto".into(),
         "Estamos buscando personas con experiencia en Rust y async para un equipo…".into(),
-        ("ayer".into(), "ayer, 15:20".into(), Yesterday),
+        at(12, 6, 15, 20),
         true,
         vec![
             Text("Hola, ¿qué tal?".into()),
@@ -351,7 +364,7 @@ pub fn emails() -> Vec<Email> {
         "ganador@super-premios.biz".into(),
         "¡¡Has sido seleccionado para un premio!!".into(),
         "Felicidades, solo tienes que confirmar tus datos en las próximas 24 horas…".into(),
-        ("lun".into(), "lunes 30 nov, 03:12".into(), ThisWeek),
+        at(12, 2, 3, 12),
         true,
         vec![Text("¡¡FELICIDADES!! Has sido seleccionado. Solo tienes que confirmar tus datos en las próximas 24 horas para reclamar tu premio.".into())],
     ));
@@ -363,7 +376,7 @@ pub fn emails() -> Vec<Email> {
         "lucia@estudionorte.pe".into(),
         "Re: Revisión del diseño de la landing".into(),
         "¡Me encanta! Solo cambiaría el color de los botones secundarios…".into(),
-        ("10:58".into(), "hoy, 10:58".into(), Today),
+        at(12, 7, 10, 58),
         false,
         vec![Text("¡Me encanta! Solo cambiaría el color de los botones secundarios. El jueves me viene perfecto.".into())],
     );
@@ -376,7 +389,7 @@ pub fn emails() -> Vec<Email> {
         "andrea.salas@estudionorte.pe".into(),
         "Prototipo de termail".into(),
         "Te comparto el prototipo de la interfaz para que lo revises antes del viernes…".into(),
-        ("09:40".into(), "hoy, 09:40".into(), Today),
+        at(12, 7, 9, 40),
         false,
         vec![Text("Te comparto el prototipo de la interfaz para que lo revises antes del viernes…".into())],
     );
@@ -389,7 +402,7 @@ pub fn emails() -> Vec<Email> {
         "notificaciones@forja.dev".into(),
         "[termail] Bienvenida a tu nuevo repositorio".into(),
         "Tu repositorio termail está listo. Estos son los siguientes pasos…".into(),
-        ("1 dic".into(), "martes 1 dic, 08:00".into(), Earlier),
+        at(11, 24, 8, 0),
         false,
         vec![Text("Tu repositorio termail está listo. Estos son los siguientes pasos para empezar.".into())],
     ));
@@ -429,7 +442,12 @@ impl MailBackend for MockBackend {
         Ok(emails())
     }
 
-    async fn newsletters(&self) -> Result<Vec<Newsletter>> {
+    async fn overview(&self) -> Result<Overview> {
+        Ok(Overview { now: now(), activity: ACTIVITY, total_mails: 2341 })
+    }
+
+    async fn newsletters(&self, _emails: &[Email], _now: &ZonedDateTime) -> Result<Vec<Newsletter>> {
+        // En los datos de prueba los totales están inventados.
         Ok(newsletters())
     }
 }

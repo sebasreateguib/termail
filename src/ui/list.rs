@@ -8,6 +8,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{panel, text};
 use crate::app::{App, Focus, SidebarItem};
+use crate::dates;
 use crate::model::{Folder, Group};
 use crate::theme::*;
 
@@ -77,7 +78,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut rows = Vec::new();
     let mut last_group = None;
     for (pos, &idx) in visible.iter().enumerate() {
-        let group = app.emails[idx].group;
+        let group = dates::group(app.emails[idx].received_at, &app.now);
         if last_group != Some(group) {
             rows.push(Row::Header { group, gap: last_group.is_some() });
             last_group = Some(group);
@@ -182,7 +183,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
                     right.push(Span::styled("★ ", Style::new().fg(YELLOW)));
                 }
                 let time_style = if e.unread { Style::new().fg(ACCENT) } else { Style::new().fg(MUTED) };
-                right.push(Span::styled(e.time.clone(), time_style));
+                right.push(Span::styled(dates::short(e.received_at, &app.now), time_style));
 
                 let right_w: usize = right.iter().map(|s| text::width(&s.content)).sum();
                 let from = text::truncate(&who, w.saturating_sub(2 + right_w + 2));

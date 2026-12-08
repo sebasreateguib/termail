@@ -3,6 +3,7 @@
 //! No dependen de ningún backend. Cada backend (IMAP, datos de prueba…) se
 //! encarga de traducir lo suyo a estos tipos.
 
+use jiff::Timestamp;
 use ratatui::style::Color;
 
 use crate::theme;
@@ -140,14 +141,15 @@ pub enum Block {
 #[derive(Clone, Debug)]
 pub struct Email {
     pub folder: Folder,
+    /// Nombre y dirección de quien escribe. En Enviados y Borradores, de a quien
+    /// se escribe (así se muestran en la lista).
     pub from: String,
     pub addr: String,
     pub to: String,
     pub subject: String,
     pub preview: String,
-    pub time: String,
-    pub date: String,
-    pub group: Group,
+    /// Cuándo llegó. La interfaz calcula de aquí "10:42", "ayer" y el grupo.
+    pub received_at: Timestamp,
     pub unread: bool,
     pub starred: bool,
     pub labels: Vec<Label>,

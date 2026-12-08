@@ -8,8 +8,8 @@ use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 
 use super::text;
 use crate::app::{App, SidebarItem};
-use crate::mock;
-use crate::model::{Folder, Group, SubStatus};
+use crate::dates;
+use crate::model::{Folder, SubStatus};
 use crate::theme::*;
 
 const BARS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
@@ -19,7 +19,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(BORDER))
         .title(Line::from(Span::styled(" Resumen ", Style::new().fg(SUBTEXT))))
-        .title_top(Line::from(Span::styled(format!(" {} ", mock::TODAY), Style::new().fg(MUTED))).right_aligned())
+        .title_top(Line::from(Span::styled(format!(" {} ", dates::today(&app.now)), Style::new().fg(MUTED))).right_aligned())
         .padding(Padding::horizontal(1))
         .style(Style::new().bg(BG));
     let inner = block.inner(area);
@@ -29,16 +29,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     // ── Contadores ──────────────────────────────────────────────────────
     let unread = app.total_unread();
     let screener = app.unread_in(SidebarItem::Folder(Folder::Screener));
-    let today = app
-        .emails
-        .iter()
-        .filter(|e| e.group == Group::Today && matches!(e.folder, Folder::Inbox | Folder::Screener))
-        .count();
-    let sent = app
-        .emails
-        .iter()
-        .filter(|e| e.group == Group::Today && e.folder == Folder::Sent)
-        .count();
+    let today = app.received_today(&[Folder::Inbox, Folder::Screener]);
+    let sent = app.received_today(&[Folder::Sent]);
 
     let groups: Vec<Vec<Span>> = [
         (unread, "sin leer", PEACH),
@@ -66,7 +58,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     // ── Actividad: barras de dos filas de alto (16 niveles) ─────────────
-    let days = mock::ACTIVITY;
+    let days = app.activity;
     let max = *days.iter().max().unwrap_or(&1) as f32;
     // Barras de 2 columnas si hay sitio, si no de 1.
     let bar_w = if w >= days.len() * 3 + 22 { 2 } else { 1 };

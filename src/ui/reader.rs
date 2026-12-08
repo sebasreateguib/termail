@@ -9,6 +9,9 @@ use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarStat
 
 use super::{image, logo, panel, text};
 use crate::app::{App, Focus};
+use jiff::ZonedDateTime;
+
+use crate::dates;
 use crate::model::{Block, Email, Folder};
 use crate::theme::*;
 
@@ -30,7 +33,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
 
-    let lines = build(email, inner.width as usize, app.frame);
+    let lines = build(email, &app.now, inner.width as usize, app.frame);
     let content_h = lines.len();
     let view_h = inner.height as usize;
 
@@ -84,7 +87,8 @@ fn draw_empty(frame: &mut Frame, area: Rect) {
 }
 
 /// Convierte el correo en líneas listas para dibujar, a un ancho dado.
-fn build(e: &Email, w: usize, frame: u64) -> Vec<Line<'static>> {
+fn build(e: &Email, now: &ZonedDateTime, w: usize, frame: u64) -> Vec<Line<'static>> {
+    let date_text = dates::long(e.received_at, now);
     let mut out: Vec<Line<'static>> = Vec::new();
     let blank = || Line::raw("");
 
@@ -107,9 +111,9 @@ fn build(e: &Email, w: usize, frame: u64) -> Vec<Line<'static>> {
         Style::new().fg(BG).bg(avatar_color(&e.from)).add_modifier(Modifier::BOLD),
     );
     let mut left = vec![avatar, Span::raw("  "), Span::styled(e.from.to_string(), Style::new().fg(TEXT).add_modifier(Modifier::BOLD))];
-    let date = Span::styled(e.date.clone(), Style::new().fg(MUTED));
+    let date = Span::styled(date_text.clone(), Style::new().fg(MUTED));
     let addr = format!("  <{}>", e.addr);
-    if text::width(&e.from) + text::width(&addr) + text::width(&e.date) + 8 < w {
+    if text::width(&e.from) + text::width(&addr) + text::width(&date_text) + 8 < w {
         left.push(Span::styled(addr.clone(), Style::new().fg(MUTED)));
         out.push(text::spread(left, vec![date], w));
     } else {

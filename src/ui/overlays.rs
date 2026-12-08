@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
 use super::text;
 use crate::app::{App, ComposeField, ComposeState, NewslettersState, Overlay, SearchState, ToastKind};
+use crate::dates;
 use crate::model::SubStatus;
 use crate::theme::*;
 
@@ -140,7 +141,7 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
             left.extend(text::highlighted(&e.from, &hit.from_hits, from_style, hl));
             let right = vec![
                 Span::styled(format!(" {} ", e.folder.short()), Style::new().fg(SUBTEXT).bg(blend(BG_RAISED, MUTED, 0.25))),
-                Span::styled(format!("  {:>5}", e.time), Style::new().fg(MUTED)),
+                Span::styled(format!("  {:>5}", dates::short(e.received_at, &app.now)), Style::new().fg(MUTED)),
             ];
             buf.set_line(results.x, y, &text::spread(left, right, w), results.width);
 

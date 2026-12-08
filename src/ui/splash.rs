@@ -13,7 +13,6 @@ use crate::theme::*;
 
 /// En el prototipo es inventado. En la versión real será lo que haya en el
 /// servidor.
-const TOTAL_MAILS: u32 = 2341;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App, progress: f32) {
@@ -50,7 +49,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, progress: f32) {
         .collect();
     bar.push(Span::styled("━".repeat(bar_w - filled), Style::new().fg(BORDER)));
 
-    let count = (p * TOTAL_MAILS as f32).round() as u32;
+    let count = (p * app.total_mails as f32).round() as u32;
 
     lines.extend([
         Line::raw(""),
@@ -65,7 +64,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, progress: f32) {
         Line::from(bar),
         Line::from(vec![
             Span::styled(text::thousands(count), Style::new().fg(TEXT)),
-            Span::styled(format!(" / {} correos · {}", text::thousands(TOTAL_MAILS), app.account.address), Style::new().fg(MUTED)),
+            Span::styled(format!(" / {} correos · {}", text::thousands(app.total_mails), app.account.address), Style::new().fg(MUTED)),
         ]),
     ]);
 

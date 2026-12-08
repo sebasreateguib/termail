@@ -1,6 +1,7 @@
 mod app;
 mod backend;
 mod credentials;
+mod dates;
 mod fuzzy;
 mod imap;
 mod login;

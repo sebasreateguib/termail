@@ -5,8 +5,11 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::fuzzy;
+use jiff::ZonedDateTime;
+
 use crate::backend::Mailbox;
-use crate::model::{Account, Attachment, Block, Email, Folder, Group, Label, Newsletter, SubStatus};
+use crate::dates;
+use crate::model::{Account, Attachment, Block, Email, Folder, Label, Newsletter, SubStatus};
 
 /// Tiempo que tienes para deshacer un envío.
 pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
@@ -91,6 +94,12 @@ pub struct PendingSend {
 
 pub struct App {
     pub account: Account,
+    /// La hora actual, en la zona horaria del usuario. Se fija al arrancar.
+    pub now: ZonedDateTime,
+    /// Correos recibidos cada uno de los últimos 14 días (el último es hoy).
+    pub activity: [u32; 14],
+    /// Cuántos correos hay en la bandeja de entrada, para la pantalla de inicio.
+    pub total_mails: u32,
     pub emails: Vec<Email>,
     pub newsletters: Vec<Newsletter>,
     pub sidebar: Vec<SidebarItem>,
@@ -115,14 +124,21 @@ pub struct App {
 
 impl App {
     pub fn new(mailbox: Mailbox) -> Self {
+        // Los más recientes primero, sea cual sea el orden en que los dé el backend.
+        let mut emails = mailbox.emails;
+        emails.sort_by_key(|e| std::cmp::Reverse(e.received_at));
+        // Solo se muestran las etiquetas que tienen algún correo.
         let sidebar = Folder::ALL
             .iter()
             .map(|&f| SidebarItem::Folder(f))
-            .chain(Label::ALL.iter().map(|&l| SidebarItem::Label(l)))
+            .chain(Label::ALL.iter().filter(|l| emails.iter().any(|e| e.labels.contains(l))).map(|&l| SidebarItem::Label(l)))
             .collect();
         Self {
             account: mailbox.account,
-            emails: mailbox.emails,
+            now: mailbox.overview.now,
+            activity: mailbox.overview.activity,
+            total_mails: mailbox.overview.total_mails,
+            emails,
             newsletters: mailbox.newsletters,
             sidebar,
             sidebar_idx: 0,
@@ -165,6 +181,14 @@ impl App {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Cuántos correos de `folder` llegaron hoy.
+    pub fn received_today(&self, in_folders: &[Folder]) -> usize {
+        self.emails
+            .iter()
+            .filter(|e| in_folders.contains(&e.folder) && dates::group(e.received_at, &self.now) == crate::model::Group::Today)
+            .count()
     }
 
     pub fn unread_in(&self, item: SidebarItem) -> usize {
@@ -659,9 +683,7 @@ impl App {
                 to: draft.to.clone(),
                 subject: subject.clone(),
                 preview,
-                time: "ahora".to_string(),
-                date: "hoy, ahora mismo".to_string(),
-                group: Group::Today,
+                received_at: self.now.timestamp(),
                 unread: false,
                 starred: false,
                 labels: vec![],
