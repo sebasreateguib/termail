@@ -97,7 +97,7 @@ fn setup(scene: &str) -> App {
         "help" => press(&mut app, KeyCode::Char('?')),
         // Con cuenta real: la pantalla de inicio mientras llegan los primeros correos.
         "connecting" => {
-            let worker = crate::worker::spawn::<crate::mock::MockBackend, _, _>(crate::worker::Plan::default(), || std::future::pending());
+            let worker = crate::worker::spawn::<crate::mock::MockBackend, _, _>(crate::worker::Plan::default(), std::future::pending);
             app = App::connecting(app.account.clone(), worker);
             app.sync.status = "Descargando Bandeja de entrada…".into();
             app.sync.inbox_loaded = 50;
