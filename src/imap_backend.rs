@@ -13,22 +13,19 @@ use futures::TryStreamExt;
 use jiff::{Timestamp, ToSpan, ZonedDateTime};
 use tokio::sync::Mutex;
 
-use crate::backend::{BackendError, MailBackend, Mailbox, Overview, Result, load, newsletters_from};
+use crate::backend::{BackendError, MailBackend, Overview, Page, Result, Text};
 use crate::credentials::Credentials;
 use crate::imap::{self, ImapSession};
 use crate::mime;
-use crate::model::{Account, Attachment, Email, Folder, Newsletter};
+use crate::model::{Account, Attachment, Email, Folder};
 use crate::provider;
 use crate::dates;
 
-/// Cuántos correos se cargan de la bandeja de entrada y de cada una de las demás carpetas.
-/// La carga tarda unos 30-60 ms por correo (Gmail va a unos 2,5 MB/s), así que arrancar
-/// con más se nota. Cuando la carga sea en segundo plano, esto podrá subir.
-const INBOX_LIMIT: u32 = 100;
-const OTHER_LIMIT: u32 = 30;
 /// De la parte de texto de cada mensaje se descargan como mucho estos bytes.
 /// Los adjuntos no dependen de esto: se leen de BODYSTRUCTURE.
 const TEXT_CAP: u32 = 64 * 1024;
+/// Tope del texto cuando se pide entero, para no bajar decenas de MB por un newsletter enorme.
+const FULL_TEXT_CAP: u32 = 4 * 1024 * 1024;
 
 fn be(e: impl std::fmt::Display) -> BackendError {
     BackendError(e.to_string())
@@ -153,10 +150,6 @@ impl ImapBackend {
         Ok(s.status(remote, "(MESSAGES)").await.map_err(be)?.exists)
     }
 
-    pub async fn close(self) {
-        let _ = self.session.into_inner().logout().await;
-    }
-
     fn remote_of(&self, folder: Folder) -> Option<&str> {
         self.remotes.iter().find(|r| r.folder == Some(folder)).map(|r| r.name.as_str())
     }
@@ -253,7 +246,7 @@ struct Item {
     part: Option<TextPart>,
 }
 
-/// Carga los últimos `limit` mensajes de una carpeta en dos fases:
+/// Carga una página de mensajes de una carpeta (los `skip` más recientes se saltan) en dos fases:
 ///
 /// 1. Cabeceras, marcas, fecha y estructura MIME de todos (barato).
 /// 2. Solo la parte de texto de cada uno (`BODY[1]`, `BODY[1.1]`…), agrupando los
@@ -261,14 +254,17 @@ struct Item {
 ///
 /// Pedir el mensaje entero (`BODY[]`) es mucho más lento: Gmail tiene que
 /// ensamblarlo, adjuntos incluidos, aunque solo se descarguen los primeros bytes.
-async fn fetch_folder(session: &mut ImapSession, remote: &str, folder: Folder, limit: u32, account: &str) -> Result<Vec<Email>> {
+async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, skip: u32, take: u32, account: &str) -> Result<Page> {
     let mailbox = session.examine(remote).await.map_err(be)?;
-    if mailbox.exists == 0 {
-        return Ok(vec![]);
+    let total = mailbox.exists;
+    if skip >= total || take == 0 {
+        return Ok(Page { emails: vec![], total });
     }
-    let first = mailbox.exists.saturating_sub(limit - 1).max(1);
+    // Los números de secuencia crecen con la antigüedad: el más reciente es `total`.
+    let last = total - skip;
+    let first = last.saturating_sub(take - 1).max(1);
     let query = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER])";
-    let fetched: Vec<_> = session.fetch(format!("{first}:{}", mailbox.exists), query).await.map_err(be)?.try_collect().await.map_err(be)?;
+    let fetched: Vec<_> = session.fetch(format!("{first}:{last}"), query).await.map_err(be)?.try_collect().await.map_err(be)?;
 
     let items: Vec<Item> = fetched
         .iter()
@@ -316,16 +312,17 @@ async fn fetch_folder(session: &mut ImapSession, remote: &str, folder: Folder, l
         }
     }
 
-    Ok(items
+    let emails = items
         .into_iter()
         .map(|item| {
-            let (body, preview) = mime::text_to_body(texts.get(&item.uid).map_or("", String::as_str), truncated.get(&item.uid).copied());
+            let (body, preview) = mime::text_to_body(texts.get(&item.uid).map_or("", String::as_str));
             let h = item.head;
             // En Enviados y Borradores la lista muestra a quién se escribió.
             let outgoing = matches!(folder, Folder::Sent | Folder::Drafts);
             let (from, addr) = if outgoing { (h.to_name, h.to_addr.clone()) } else { (h.from_name, h.from_addr) };
             Email {
                 folder,
+                uid: item.uid,
                 from: if from.is_empty() { "(sin destinatario)".into() } else { from },
                 addr,
                 to: if h.to_addr.is_empty() { account.to_string() } else { h.to_addr },
@@ -338,9 +335,11 @@ async fn fetch_folder(session: &mut ImapSession, remote: &str, folder: Folder, l
                 attachments: item.attachments,
                 newsletter: h.newsletter,
                 body,
+                partial: truncated.get(&item.uid).copied(),
             }
         })
-        .collect())
+        .collect();
+    Ok(Page { emails, total })
 }
 
 /// Correos recibidos en la bandeja cada uno de los últimos 14 días (el último es hoy).
@@ -369,41 +368,52 @@ impl MailBackend for ImapBackend {
         Ok(Account { address: self.address.clone() })
     }
 
-    async fn emails(&self) -> Result<Vec<Email>> {
-        let mut session = self.session.lock().await;
-        let mut all = Vec::new();
-        for folder in Folder::ALL {
-            let Some(remote) = self.remote_of(folder) else { continue };
-            let limit = if folder == Folder::Inbox { INBOX_LIMIT } else { OTHER_LIMIT };
-            eprintln!("  {}…", folder.name());
-            all.extend(fetch_folder(&mut session, remote, folder, limit, &self.address).await?);
-        }
-        Ok(all)
-    }
-
     async fn overview(&self) -> Result<Overview> {
         let now = ZonedDateTime::now();
         let mut session = self.session.lock().await;
         let total = session.examine("INBOX").await.map_err(be)?.exists;
         let activity = inbox_activity(&mut session, &now).await?;
-        Ok(Overview { now, activity, total_mails: total })
+        Ok(Overview { now, activity, total_mails: total, newsletters: None })
     }
 
-    async fn newsletters(&self, emails: &[Email], _now: &ZonedDateTime) -> Result<Vec<Newsletter>> {
-        Ok(newsletters_from(emails))
+    async fn folders(&self) -> Result<Vec<Folder>> {
+        let wanted = [Folder::Inbox, Folder::Sent, Folder::Drafts, Folder::Spam, Folder::Trash, Folder::Archive];
+        Ok(wanted.into_iter().filter(|&f| self.remote_of(f).is_some()).collect())
     }
-}
 
-/// Se conecta, carga todo y cierra la sesión. Para arrancar la interfaz.
-pub fn load_blocking(creds: &Credentials) -> std::io::Result<Mailbox> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    rt.block_on(async {
-        let backend = ImapBackend::connect(creds).await?;
-        let mailbox = load(&backend).await;
-        backend.close().await;
-        mailbox
-    })
-    .map_err(std::io::Error::other)
+    async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page> {
+        let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))?;
+        let mut session = self.session.lock().await;
+        fetch_page(&mut session, remote, folder, skip, take, &self.address).await
+    }
+
+    async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text> {
+        let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))?;
+        let mut session = self.session.lock().await;
+        session.examine(remote).await.map_err(be)?;
+
+        let structure: Vec<_> = session.uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)").await.map_err(be)?.try_collect().await.map_err(be)?;
+        let part = structure
+            .first()
+            .and_then(|f| f.bodystructure())
+            .and_then(pick_text_part)
+            .ok_or_else(|| BackendError("el mensaje no tiene parte de texto".into()))?;
+
+        let section = part.path.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+        let query = format!("(UID BODY.PEEK[{section}]<0.{FULL_TEXT_CAP}>)");
+        let fetched: Vec<_> = session.uid_fetch(uid.to_string(), query).await.map_err(be)?.try_collect().await.map_err(be)?;
+        let wanted = SectionPath::Part(part.path.clone(), None);
+        let bytes = fetched
+            .iter()
+            .find_map(|f| f.section(&wanted))
+            .ok_or_else(|| BackendError("el servidor no devolvió el texto (¿se borró el mensaje?)".into()))?;
+        let (body, preview) = mime::text_to_body(&mime::decode_text_part(bytes, part.html, part.charset.as_deref(), part.encoding));
+        Ok(Text { body, preview })
+    }
+
+    async fn close(self) {
+        let _ = self.session.into_inner().logout().await;
+    }
 }
 
 #[cfg(test)]
@@ -527,40 +537,89 @@ mod tests {
         assert_eq!(compress_uids(vec![3, 1, 2, 7, 9, 10, 10]), "1:3,7,9:10");
     }
 
-    /// Carga el correo REAL de la cuenta con la que se inició sesión e imprime
-    /// solo estadísticas (nunca asuntos, remitentes ni texto). Sirve para
-    /// comprobar el parseo con correo de verdad.
+    /// Carga el correo REAL de la cuenta con la que se inició sesión, por el mismo camino
+    /// que la interfaz (el worker), e imprime solo estadísticas: nunca asuntos,
+    /// remitentes ni texto. Después pide el texto completo de un correo cortado.
     /// `cargo test real_account -- --ignored --nocapture`
     #[test]
     #[ignore = "usa la cuenta real y la red"]
     fn real_account_loads_and_parses() {
         use crate::model::Block;
+        use crate::worker::{self, Event, Plan, Request};
+        use std::time::{Duration, Instant};
+
         let creds = crate::credentials::load_real_default().unwrap().expect("inicia sesión con `termail login` antes");
-        let started = std::time::Instant::now();
-        let mb = load_blocking(&creds).expect("carga");
-        println!("\ncarga completa en {:.1?}", started.elapsed());
+        let started = Instant::now();
+        let w = worker::spawn(Plan::default(), move || async move { ImapBackend::connect(&creds).await });
 
-        for f in Folder::ALL {
-            let v: Vec<_> = mb.emails.iter().filter(|e| e.folder == f).collect();
-            if v.is_empty() {
-                continue;
+        let mut emails: Vec<Email> = vec![];
+        let (mut overview, mut first_chunk_at, mut chunks) = (None, None, 0);
+        loop {
+            assert!(started.elapsed() < Duration::from_secs(180), "la carga no terminó");
+            for ev in w.events() {
+                match ev {
+                    Event::Emails { emails: mut e, .. } => {
+                        chunks += 1;
+                        first_chunk_at.get_or_insert(started.elapsed());
+                        emails.append(&mut e);
+                    }
+                    Event::Overview(o) => overview = Some(o),
+                    Event::Failed(m) => panic!("falló: {m}"),
+                    Event::Done => {
+                        let o = overview.as_ref().expect("faltó Overview");
+                        println!("\nprimer trozo de la bandeja a los {:.1?}; todo cargado a los {:.1?} ({chunks} trozos)", first_chunk_at.unwrap(), started.elapsed());
+                        report(&emails, o);
+                        // Texto completo bajo demanda de un correo cortado.
+                        let Some(cut) = emails.iter().find(|e| e.partial.is_some()) else {
+                            println!("ningún correo cortado: nada que descargar");
+                            w.shutdown(Duration::from_secs(5));
+                            return;
+                        };
+                        let before: usize = cut.body.iter().map(|b| if let Block::Text(t) = b { t.len() } else { 0 }).sum();
+                        let t0 = Instant::now();
+                        w.request(Request::FullText { folder: cut.folder, uid: cut.uid });
+                        loop {
+                            assert!(t0.elapsed() < Duration::from_secs(60), "el texto completo no llegó");
+                            if let Some(Event::FullText { result, .. }) = w.events().into_iter().find(|e| matches!(e, Event::FullText { .. })) {
+                                let text = result.expect("texto completo");
+                                let after: usize = text.body.iter().map(|b| if let Block::Text(t) = b { t.len() } else { 0 }).sum();
+                                println!("texto completo en {:.1?}: {before} → {after} caracteres (corte original: {:?} bytes)", t0.elapsed(), cut.partial);
+                                assert!(after > before, "el texto completo no es más largo que el cortado");
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        let t0 = Instant::now();
+                        w.shutdown(Duration::from_secs(5));
+                        println!("cierre de sesión: {:.1?}", t0.elapsed());
+                        return;
+                    }
+                    _ => {}
+                }
             }
-            let oldest = v.iter().map(|e| e.received_at).min().unwrap();
-            let newest = v.iter().map(|e| e.received_at).max().unwrap();
-            println!("{:<20} {:>4} correos   {} → {}", f.name(), v.len(), oldest.to_zoned_datetime(mb.overview.now.time_zone().clone()).date(), newest.to_zoned_datetime(mb.overview.now.time_zone().clone()).date());
+            std::thread::sleep(Duration::from_millis(20));
         }
-        let e = &mb.emails;
-        let count = |f: &dyn Fn(&Email) -> bool| e.iter().filter(|x| f(x)).count();
-        println!("sin leer: {}   destacados: {}   con adjuntos: {}   newsletters: {}", count(&|x| x.unread), count(&|x| x.starred), count(&|x| !x.attachments.is_empty()), count(&|x| x.newsletter));
-        println!("remitente vacío: {}   sin asunto: {}   ilegibles: {}   sin dirección: {}", count(&|x| x.from.is_empty()), count(&|x| x.subject == "(sin asunto)"), count(&|x| x.subject == "(mensaje ilegible)"), count(&|x| x.addr.is_empty()));
-        println!("sin texto: {}   truncados: {}   preview vacío: {}", count(&|x| matches!(x.body.as_slice(), [Block::Text(t)] if t == "(sin texto)")), count(&|x| matches!(x.body.last(), Some(Block::Quote(q)) if q.starts_with("Texto de"))), count(&|x| x.preview.is_empty()));
-        let html_left = count(&|x| x.body.iter().any(|b| matches!(b, Block::Text(t) if t.contains("<div") || t.contains("<table") || t.contains("<span") || t.contains("</"))));
-        println!("cuerpos con etiquetas HTML sueltas: {html_left}");
-        println!("actividad 14 días: {:?} (suma {})", mb.overview.activity, mb.overview.activity.iter().sum::<u32>());
-        println!("total en bandeja: {}   newsletters agrupadas: {} (la mayor: {} correos)", mb.overview.total_mails, mb.newsletters.len(), mb.newsletters.first().map_or(0, |n| n.count));
 
-        assert!(!e.is_empty());
-        assert_eq!(count(&|x| x.subject == "(mensaje ilegible)"), 0, "hay mensajes que mail-parser no pudo leer");
+        fn report(e: &[Email], o: &Overview) {
+            for f in Folder::ALL {
+                let v: Vec<_> = e.iter().filter(|x| x.folder == f).collect();
+                if v.is_empty() {
+                    continue;
+                }
+                let oldest = v.iter().map(|x| x.received_at).min().unwrap();
+                let newest = v.iter().map(|x| x.received_at).max().unwrap();
+                let tz = o.now.time_zone().clone();
+                println!("{:<20} {:>4} correos   {} → {}", f.name(), v.len(), oldest.to_zoned_datetime(tz.clone()).date(), newest.to_zoned_datetime(tz).date());
+            }
+            let count = |f: &dyn Fn(&Email) -> bool| e.iter().filter(|x| f(x)).count();
+            let dup = e.len() - e.iter().map(|x| (x.folder, x.uid)).collect::<std::collections::HashSet<_>>().len();
+            println!("sin leer: {}   con adjuntos: {}   newsletters: {}   cortados: {}   duplicados: {dup}", count(&|x| x.unread), count(&|x| !x.attachments.is_empty()), count(&|x| x.newsletter), count(&|x| x.partial.is_some()));
+            println!("remitente vacío: {}   sin asunto: {}   ilegibles: {}   sin texto: {}", count(&|x| x.from.is_empty()), count(&|x| x.subject == "(sin asunto)"), count(&|x| x.subject == "(mensaje ilegible)"), count(&|x| matches!(x.body.as_slice(), [Block::Text(t)] if t == "(sin texto)")));
+            println!("actividad 14 días: {:?} (suma {})   total en bandeja: {}", o.activity, o.activity.iter().sum::<u32>(), o.total_mails);
+            assert!(!e.is_empty());
+            assert_eq!(dup, 0, "hay correos repetidos entre trozos");
+            assert_eq!(count(&|x| x.subject == "(mensaje ilegible)"), 0, "hay mensajes que mail-parser no pudo leer");
+        }
     }
 
     #[test]

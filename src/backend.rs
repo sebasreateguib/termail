@@ -8,7 +8,7 @@ use std::fmt;
 
 use jiff::ZonedDateTime;
 
-use crate::model::{Account, Email, Newsletter};
+use crate::model::{Account, Block, Email, Folder, Newsletter};
 
 #[derive(Debug)]
 pub struct BackendError(pub String);
@@ -23,21 +23,40 @@ impl std::error::Error for BackendError {}
 
 pub type Result<T> = std::result::Result<T, BackendError>;
 
-/// Lo que ofrece una fuente de correo.
+/// Lo que ofrece una fuente de correo (por ahora, solo lectura).
 ///
-/// Por ahora es solo lectura y entrega todo de golpe, que es lo que necesita el
-/// prototipo. Crecerá con el backend IMAP: cabeceras por carpeta, cuerpo bajo
-/// demanda, marcas de leído, envío…
+/// Está pensado para cargar poco a poco: la interfaz pide primero lo más reciente
+/// y el resto después, sin esperar a tenerlo todo.
 pub trait MailBackend {
     async fn account(&self) -> Result<Account>;
-    async fn emails(&self) -> Result<Vec<Email>>;
     /// Cifras para la pantalla de inicio y el resumen.
     async fn overview(&self) -> Result<Overview>;
-    /// Provisional: con la caché local las newsletters se calcularán con una
-    /// consulta y esto saldrá del trait. Hoy se agrupan los correos ya cargados.
-    async fn newsletters(&self, emails: &[Email], now: &ZonedDateTime) -> Result<Vec<Newsletter>>;
+    /// Las carpetas de termail que existen en esta cuenta, en el orden en que
+    /// conviene cargarlas (la bandeja de entrada primero).
+    async fn folders(&self) -> Result<Vec<Folder>>;
+    /// Correos de una carpeta, del más reciente al más antiguo: se saltan los `skip`
+    /// primeros (los ya cargados) y se devuelven hasta `take`.
+    async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page>;
+    /// El texto entero de un mensaje (`emails` puede traer solo el principio).
+    async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text>;
+    /// Cierra la sesión.
+    async fn close(self);
 }
 
+#[derive(Debug)]
+pub struct Page {
+    pub emails: Vec<Email>,
+    /// Cuántos correos hay en total en la carpeta.
+    pub total: u32,
+}
+
+#[derive(Debug)]
+pub struct Text {
+    pub body: Vec<Block>,
+    pub preview: String,
+}
+
+#[derive(Debug)]
 pub struct Overview {
     /// La hora actual, en la zona horaria del usuario.
     pub now: ZonedDateTime,
@@ -45,9 +64,13 @@ pub struct Overview {
     pub activity: [u32; 14],
     /// Cuántos correos hay en la bandeja de entrada.
     pub total_mails: u32,
+    /// Las newsletters, si el backend ya las sabe. Si no (`None`), se agrupan los
+    /// correos cargados. Cuando exista la caché local, siempre las dará ella.
+    pub newsletters: Option<Vec<Newsletter>>,
 }
 
-/// Todo lo que necesita la interfaz para arrancar.
+/// Todo de golpe, para cuando no hace falta cargar poco a poco (pruebas de la interfaz).
+/// Sin límite: solo sirve para fuentes pequeñas, como los datos de prueba.
 pub struct Mailbox {
     pub account: Account,
     pub emails: Vec<Email>,
@@ -56,15 +79,27 @@ pub struct Mailbox {
 }
 
 pub async fn load(backend: &impl MailBackend) -> Result<Mailbox> {
+    const PAGE: u32 = 100;
     let account = backend.account().await?;
-    let emails = backend.emails().await?;
-    let overview = backend.overview().await?;
-    let newsletters = backend.newsletters(&emails, &overview.now).await?;
+    let mut overview = backend.overview().await?;
+    let mut emails = Vec::new();
+    for folder in backend.folders().await? {
+        let mut skip = 0;
+        loop {
+            let page = backend.emails(folder, skip, PAGE).await?;
+            let got = page.emails.len() as u32;
+            emails.extend(page.emails);
+            skip += got;
+            if got == 0 || skip >= page.total {
+                break;
+            }
+        }
+    }
+    let newsletters = overview.newsletters.take().unwrap_or_else(|| newsletters_from(&emails));
     Ok(Mailbox { account, emails, newsletters, overview })
 }
 
-/// Carga desde código síncrono. Es un puente temporal: cuando la interfaz
-/// hable con el backend por canales (con tokio de verdad), desaparece.
+/// Carga desde código síncrono (la interfaz con datos de prueba y sus pruebas).
 pub fn load_blocking(backend: &impl MailBackend) -> std::io::Result<Mailbox> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(load(backend)).map_err(std::io::Error::other)
@@ -128,6 +163,7 @@ mod tests {
     fn mail(addr: &str, name: &str, day: i8, newsletter: bool, folder: Folder) -> Email {
         Email {
             folder,
+            uid: 0,
             from: name.into(),
             addr: addr.into(),
             to: "yo@gmail.com".into(),
@@ -140,6 +176,7 @@ mod tests {
             attachments: vec![],
             newsletter,
             body: vec![],
+            partial: None,
         }
     }
 

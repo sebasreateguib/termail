@@ -13,6 +13,8 @@ use jiff::ZonedDateTime;
 
 use crate::dates;
 use crate::model::{Block, Email, Folder};
+use crate::sync::TextNote;
+use super::splash::SPINNER;
 use crate::theme::*;
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -33,7 +35,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
 
-    let lines = build(email, &app.now, inner.width as usize, app.frame);
+    let lines = build(email, &app.now, app.text_note(email), inner.width as usize, app.frame);
     let content_h = lines.len();
     let view_h = inner.height as usize;
 
@@ -87,7 +89,7 @@ fn draw_empty(frame: &mut Frame, area: Rect) {
 }
 
 /// Convierte el correo en líneas listas para dibujar, a un ancho dado.
-fn build(e: &Email, now: &ZonedDateTime, w: usize, frame: u64) -> Vec<Line<'static>> {
+fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame: u64) -> Vec<Line<'static>> {
     let date_text = dates::long(e.received_at, now);
     let mut out: Vec<Line<'static>> = Vec::new();
     let blank = || Line::raw("");
@@ -281,6 +283,17 @@ fn build(e: &Email, now: &ZonedDateTime, w: usize, frame: u64) -> Vec<Line<'stat
                 out.push(blank());
             }
         }
+    }
+
+    // ── Texto incompleto ────────────────────────────────────────────────
+    if let Some(note) = note {
+        let (text, color) = match note {
+            TextNote::Downloading => (format!("{} Descargando el texto completo…", SPINNER[(frame % 10) as usize]), ACCENT),
+            TextNote::Failed => ("✗ No se pudo descargar el texto completo.".to_string(), YELLOW),
+            TextNote::Partial(size) => (format!("… Texto de {}: solo se muestra el principio.", crate::mime::human_size(size as usize)), MUTED),
+        };
+        out.push(Line::from(Span::styled(text, Style::new().fg(color).add_modifier(Modifier::ITALIC))));
+        out.push(blank());
     }
 
     // ── Adjuntos ────────────────────────────────────────────────────────

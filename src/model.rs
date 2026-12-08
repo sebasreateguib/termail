@@ -8,7 +8,7 @@ use ratatui::style::Color;
 
 use crate::theme;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Folder {
     Inbox,
     Screener,
@@ -141,6 +141,8 @@ pub enum Block {
 #[derive(Clone, Debug)]
 pub struct Email {
     pub folder: Folder,
+    /// Identificador del mensaje en su carpeta del servidor (0 en los datos de prueba).
+    pub uid: u32,
     /// Nombre y dirección de quien escribe. En Enviados y Borradores, de a quien
     /// se escribe (así se muestran en la lista).
     pub from: String,
@@ -156,6 +158,8 @@ pub struct Email {
     pub attachments: Vec<Attachment>,
     pub newsletter: bool,
     pub body: Vec<Block>,
+    /// Si `body` es solo el principio del texto: cuánto pesa el texto entero.
+    pub partial: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

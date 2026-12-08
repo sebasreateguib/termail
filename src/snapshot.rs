@@ -16,7 +16,7 @@ use crate::app::{App, Focus};
 use crate::ui;
 
 pub const SCENES: &[&str] = &[
-    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "newsletters", "compose", "sending", "help", "medium",
+    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "newsletters", "compose", "sending", "help", "medium", "connecting", "syncing", "offline",
 ];
 
 fn press(app: &mut App, code: KeyCode) {
@@ -95,6 +95,21 @@ fn setup(scene: &str) -> App {
             }
         }
         "help" => press(&mut app, KeyCode::Char('?')),
+        // Con cuenta real: la pantalla de inicio mientras llegan los primeros correos.
+        "connecting" => {
+            let worker = crate::worker::spawn::<crate::mock::MockBackend, _, _>(crate::worker::Plan::default(), || std::future::pending());
+            app = App::connecting(app.account.clone(), worker);
+            app.sync.status = "Descargando Bandeja de entrada…".into();
+            app.sync.inbox_loaded = 50;
+            app.sync.inbox_target = 200;
+            app.splash = Instant::now().checked_sub(Duration::from_millis(1300));
+        }
+        // La interfaz ya usable mientras sigue descargando el resto.
+        "syncing" => {
+            app.sync.phase = crate::sync::Phase::Loading;
+            app.sync.status = "Descargando Enviados…".into();
+        }
+        "offline" => app.sync.phase = crate::sync::Phase::Failed("no se pudo conectar con imap.gmail.com".into()),
         _ => {}
     }
     app.frame = 24;

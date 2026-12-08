@@ -9,17 +9,15 @@ use ratatui::widgets::Paragraph;
 
 use super::{logo, text};
 use crate::app::App;
+use crate::sync::SplashView;
 use crate::theme::*;
 
-/// En el prototipo es inventado. En la versión real será lo que haya en el
-/// servidor.
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub fn draw(frame: &mut Frame, area: Rect, app: &App, progress: f32) {
+pub fn draw(frame: &mut Frame, area: Rect, app: &App, view: &SplashView) {
     frame.buffer_mut().set_style(area, Style::new().bg(BG));
 
-    // Empieza rápido y frena al final, como una descarga real.
-    let p = 1.0 - (1.0 - progress).powi(3);
+    let p = view.bar.clamp(0.0, 1.0);
 
     let mut lines = if area.width >= logo::width(&logo::BIG) + 4 && area.height >= 18 {
         logo::render(&logo::BIG)
@@ -29,13 +27,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, progress: f32) {
         vec![]
     };
 
-    let (phase, done) = match p {
-        p if p < 0.25 => ("Conectando con imap.ejemplo.com…", false),
-        p if p < 0.75 => ("Descargando correos nuevos…", false),
-        p if p < 0.999 => ("Preparando la búsqueda…", false),
-        _ => ("Todo listo", true),
-    };
-    let status_icon = if done {
+    let phase = if view.done && app.worker.is_some() { "Todo listo" } else { view.phase.as_str() };
+    let status_icon = if view.done {
         Span::styled("✓ ", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))
     } else {
         Span::styled(format!("{} ", SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT))
@@ -49,8 +42,6 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, progress: f32) {
         .collect();
     bar.push(Span::styled("━".repeat(bar_w - filled), Style::new().fg(BORDER)));
 
-    let count = (p * app.total_mails as f32).round() as u32;
-
     lines.extend([
         Line::raw(""),
         Line::from(Span::styled(
@@ -63,8 +54,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, progress: f32) {
         Line::raw(""),
         Line::from(bar),
         Line::from(vec![
-            Span::styled(text::thousands(count), Style::new().fg(TEXT)),
-            Span::styled(format!(" / {} correos · {}", text::thousands(app.total_mails), app.account.address), Style::new().fg(MUTED)),
+            Span::styled(text::thousands(view.count), Style::new().fg(TEXT)),
+            Span::styled(format!(" / {} correos · {}", text::thousands(view.total), app.account.address), Style::new().fg(MUTED)),
         ]),
     ]);
 

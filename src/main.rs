@@ -11,8 +11,10 @@ mod mock;
 mod mime;
 mod model;
 mod provider;
+mod sync;
 mod snapshot;
 mod theme;
+mod worker;
 mod ui;
 
 use std::io;
@@ -22,7 +24,6 @@ use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::DefaultTerminal;
 
 use app::App;
-use backend::Mailbox;
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -34,35 +35,37 @@ fn main() -> io::Result<()> {
         _ => {}
     }
 
-    let mailbox = match load_mailbox(args.iter().any(|a| a == "--mock")) {
-        Ok(m) => m,
+    let mut app = match build_app(args.iter().any(|a| a == "--mock")) {
+        Ok(app) => app,
         Err(e) => login::fail(e),
     };
-    ratatui::run(|terminal| run(terminal, mailbox))
+    let result = ratatui::run(|terminal| run(terminal, &mut app));
+    // Cierra la sesión con el servidor (si la hay) antes de salir.
+    app.shutdown();
+    result
 }
 
-/// El correo real si hay una sesión iniciada; si no, datos de prueba.
-fn load_mailbox(force_mock: bool) -> io::Result<Mailbox> {
+/// Con una sesión iniciada, la aplicación se conecta al servidor en segundo plano y
+/// se va llenando sola. Sin sesión (o con `--mock`), usa datos de prueba.
+fn build_app(force_mock: bool) -> io::Result<App> {
     if !force_mock {
         match credentials::load_default() {
             Ok(Some(creds)) => {
-                eprintln!("Cargando el correo de {}…", creds.address);
-                return imap_backend::load_blocking(&creds).map_err(|e| {
-                    io::Error::other(format!("no se pudo cargar el correo de {}: {e}\n  (con `termail --mock` ves la interfaz con datos de prueba)", creds.address))
-                });
+                let account = model::Account { address: creds.address.clone() };
+                let worker = worker::spawn(worker::Plan::default(), move || async move { imap_backend::ImapBackend::connect(&creds).await });
+                return Ok(App::connecting(account, worker));
             }
             Ok(None) => eprintln!("No hay sesión iniciada: se muestran datos de prueba (usa `termail login`)."),
             Err(e) => eprintln!("No se pudo leer el llavero ({e}): se muestran datos de prueba."),
         }
     }
-    backend::load_blocking(&mock::MockBackend)
+    Ok(App::new(backend::load_blocking(&mock::MockBackend)?))
 }
 
-fn run(terminal: &mut DefaultTerminal, mailbox: Mailbox) -> io::Result<()> {
-    let mut app = App::new(mailbox);
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.quit {
         app.tick();
-        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, app))?;
 
         // Espera poco para que las animaciones (GIFs, cursor) sigan vivas.
         if event::poll(Duration::from_millis(33))? {

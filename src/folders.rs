@@ -2,6 +2,7 @@
 
 use std::io;
 
+use crate::backend::MailBackend;
 use crate::credentials;
 use crate::imap_backend::ImapBackend;
 use crate::login::fail;

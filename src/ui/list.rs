@@ -70,7 +70,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     if visible.is_empty() {
-        draw_empty(frame, inner, view);
+        draw_empty(frame, inner, view, app.sync.is_loading().then(|| super::splash::SPINNER[(app.frame % 10) as usize]));
         return;
     }
 
@@ -204,14 +204,18 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn draw_empty(frame: &mut Frame, area: Rect, view: SidebarItem) {
+fn draw_empty(frame: &mut Frame, area: Rect, view: SidebarItem, loading: Option<&str>) {
     let (title, subtitle) = match view {
+        _ if loading.is_some() => ("Cargando…", "Descargando tus correos"),
         SidebarItem::Folder(Folder::Screener) => ("Nadie nuevo por aquí", "Los remitentes nuevos aparecerán aquí"),
         SidebarItem::Folder(Folder::Inbox) => ("Bandeja vacía", "Todo al día. Disfruta el momento."),
         _ => ("Nada por aquí", "Esta carpeta está vacía"),
     };
     let lines = vec![
-        Line::from(Span::styled("✓", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))),
+        match loading {
+            Some(spinner) => Line::from(Span::styled(spinner, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))),
+            None => Line::from(Span::styled("✓", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))),
+        },
         Line::raw(""),
         Line::from(Span::styled(title, Style::new().fg(TEXT).add_modifier(Modifier::BOLD))),
         Line::from(Span::styled(subtitle, Style::new().fg(MUTED))),

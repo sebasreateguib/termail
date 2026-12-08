@@ -7,7 +7,7 @@ use jiff::civil::date;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 
-use crate::backend::{MailBackend, Overview, Result};
+use crate::backend::{BackendError, MailBackend, Overview, Page, Result, Text};
 use crate::model::*;
 use crate::theme;
 
@@ -44,6 +44,7 @@ fn mail(
 ) -> Email {
     Email {
         folder,
+        uid: 0,
         from,
         addr,
         to: ACCOUNT.to_string(),
@@ -56,6 +57,7 @@ fn mail(
         attachments: vec![],
         newsletter: false,
         body,
+        partial: None,
     }
 }
 
@@ -438,16 +440,26 @@ impl MailBackend for MockBackend {
         Ok(Account { address: ACCOUNT.to_string() })
     }
 
-    async fn emails(&self) -> Result<Vec<Email>> {
-        Ok(emails())
-    }
-
     async fn overview(&self) -> Result<Overview> {
-        Ok(Overview { now: now(), activity: ACTIVITY, total_mails: 2341 })
+        // En los datos de prueba las cifras y los totales de newsletters están inventados.
+        Ok(Overview { now: now(), activity: ACTIVITY, total_mails: 2341, newsletters: Some(newsletters()) })
     }
 
-    async fn newsletters(&self, _emails: &[Email], _now: &ZonedDateTime) -> Result<Vec<Newsletter>> {
-        // En los datos de prueba los totales están inventados.
-        Ok(newsletters())
+    async fn folders(&self) -> Result<Vec<Folder>> {
+        Ok(vec![Folder::Inbox, Folder::Screener, Folder::Sent, Folder::Drafts, Folder::Archive])
     }
+
+    async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page> {
+        let mut all: Vec<Email> = emails().into_iter().filter(|e| e.folder == folder).collect();
+        all.sort_by_key(|e| std::cmp::Reverse(e.received_at));
+        let total = all.len() as u32;
+        let emails = all.into_iter().skip(skip as usize).take(take as usize).collect();
+        Ok(Page { emails, total })
+    }
+
+    async fn full_text(&self, _folder: Folder, _uid: u32) -> Result<Text> {
+        Err(BackendError("los datos de prueba no tienen texto completo".into()))
+    }
+
+    async fn close(self) {}
 }

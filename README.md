@@ -128,7 +128,7 @@ enum Auth {
 
 ## Hoja de ruta
 
-- [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Solo lectura, con Gmail; los últimos 100 correos de la bandeja.)*
+- [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Solo lectura, con Gmail. La interfaz sale en cuanto llegan los 50 correos más recientes de la bandeja; el resto (hasta 200 en la bandeja y 30 por carpeta) se descarga en segundo plano, y el texto completo de un correo largo se pide al abrirlo.)*
 - [ ] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos.
 - [ ] **Fase 2, búsqueda:** caché en SQLite, sincronización y búsqueda instantánea.
 - [ ] **Fase 3, ordenar la bandeja:** baja de newsletters en bloque, filtro de remitentes nuevos, deshacer envío.
@@ -148,6 +148,8 @@ cargo run -- folders              # las carpetas del servidor y cuál es cuál e
 ```
 
 `login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
+
+Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. De momento las acciones (archivar, destacar, enviar…) solo cambian la vista local; todavía no se sincronizan con Gmail.
 
 ## Desarrollo
 

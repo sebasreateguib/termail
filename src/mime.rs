@@ -75,14 +75,10 @@ pub fn decode_text_part(bytes: &[u8], html: bool, charset: Option<&str>, encodin
 }
 
 /// Del texto de un mensaje a los bloques que dibuja el lector y la vista previa de la lista.
-/// `text_size`: tamaño real del texto, si lo que se tiene es solo el principio.
-pub fn text_to_body(text: &str, text_size: Option<u32>) -> (Vec<Block>, String) {
+pub fn text_to_body(text: &str) -> (Vec<Block>, String) {
     // Hay remitentes que meten HTML dentro de la parte de texto plano.
     let text = if looks_like_html(text) { html_to_text(text) } else { text.to_string() };
     let mut body = blocks(&text);
-    if let Some(size) = text_size {
-        body.push(Block::Quote(format!("Texto de {}: solo se muestra el principio.", human_size(size as usize))));
-    }
     if body.is_empty() {
         body.push(Block::Text("(sin texto)".into()));
     }
@@ -158,13 +154,13 @@ mod tests {
         attachments: Vec<Attachment>,
     }
 
-    /// Un mensaje completo. `text_size` es el tamaño real del texto si `raw` es solo su principio.
-    fn parse(raw: &[u8], text_size: Option<u32>) -> Parsed {
+    /// Un mensaje completo.
+    fn parse(raw: &[u8]) -> Parsed {
         let Some(msg) = MessageParser::default().parse(raw) else {
-            let (body, preview) = text_to_body("No se pudo interpretar este mensaje.", None);
+            let (body, preview) = text_to_body("No se pudo interpretar este mensaje.");
             return Parsed { head: Headers::unreadable(), preview, body, attachments: vec![] };
         };
-        let (body, preview) = text_to_body(&msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default(), text_size);
+        let (body, preview) = text_to_body(&msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default());
         let attachments = msg
             .attachments()
             .filter(|p| match p.content_disposition() {
@@ -187,7 +183,7 @@ mod tests {
     #[test]
     fn plain_message() {
         let raw = "From: Lucía Fernández <lucia@estudionorte.pe>\r\nTo: yo@gmail.com\r\nSubject: Revisión del diseño\r\nDate: Mon, 7 Dec 2026 10:42:00 -0500\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n¡Hola!\r\n\r\nTe paso los cambios.\r\n\r\n> Sobre la landing\r\n> ¿lo vemos el jueves?\r\n";
-        let p = parse(raw.as_bytes(), None);
+        let p = parse(raw.as_bytes());
         assert_eq!(p.head.from_name, "Lucía Fernández");
         assert_eq!(p.head.from_addr, "lucia@estudionorte.pe");
         assert_eq!(p.head.to_addr, "yo@gmail.com");
@@ -204,14 +200,14 @@ mod tests {
     fn encoded_headers_are_decoded() {
         // "Café y reunión" en base64 (RFC 2047) y un nombre con tilde en Q-encoding.
         let raw = "From: =?UTF-8?Q?Mar=C3=ADa_P=C3=A9rez?= <maria@ejemplo.com>\r\nSubject: =?UTF-8?B?Q2Fmw6kgeSByZXVuacOzbg==?=\r\n\r\ncuerpo\r\n";
-        let p = parse(raw.as_bytes(), None);
+        let p = parse(raw.as_bytes());
         assert_eq!(p.head.from_name, "María Pérez");
         assert_eq!(p.head.subject, "Café y reunión");
     }
 
     #[test]
     fn missing_name_falls_back_to_address_and_missing_subject_is_marked() {
-        let p = parse(b"From: solo@ejemplo.com\r\n\r\nhola\r\n", None);
+        let p = parse(b"From: solo@ejemplo.com\r\n\r\nhola\r\n");
         assert_eq!(p.head.from_name, "solo@ejemplo.com");
         assert_eq!(p.head.subject, "(sin asunto)");
     }
@@ -219,7 +215,7 @@ mod tests {
     #[test]
     fn newsletter_headers_and_html_only_body() {
         let raw = "From: Oxidado Weekly <hola@oxidado.dev>\r\nSubject: #212\r\nList-Unsubscribe: <https://oxidado.dev/baja>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Ratatui 0.30</h1><p>La nueva versión llegó.</p></body></html>\r\n";
-        let p = parse(raw.as_bytes(), None);
+        let p = parse(raw.as_bytes());
         assert!(p.head.newsletter);
         let all: String = p.body.iter().map(text_of).collect::<Vec<_>>().join(" ");
         assert!(all.contains("Ratatui 0.30") && all.contains("La nueva versión llegó"), "{all}");
@@ -229,7 +225,7 @@ mod tests {
     #[test]
     fn html_written_inside_a_plain_text_part_is_converted() {
         let raw = "From: a@b.com\r\nSubject: x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHola <strong>Sebastián</strong>,<br><br>mira <a href=\"https://x.com\">esto</a> y <u>esto</u>.</div>\r\n";
-        let p = parse(raw.as_bytes(), None);
+        let p = parse(raw.as_bytes());
         let all: String = p.body.iter().map(text_of).collect::<Vec<_>>().join(" ");
         assert!(all.contains("Hola") && all.contains("Sebastián") && all.contains("esto"), "{all}");
         assert!(!all.contains("<strong>") && !all.contains("<br>") && !all.contains("</div>"), "{all}");
@@ -237,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_plain_message_mentioning_a_tag_is_left_alone() {
-        let p = parse(b"From: a@b.com\r\nSubject: x\r\n\r\nUsa un <div> para eso, y <span> para lo otro.\r\n", None);
+        let p = parse(b"From: a@b.com\r\nSubject: x\r\n\r\nUsa un <div> para eso, y <span> para lo otro.\r\n");
         assert_eq!(text_of(&p.body[0]), "Usa un <div> para eso, y <span> para lo otro.");
     }
 
@@ -256,23 +252,17 @@ mod tests {
             "--XX\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n",
             "--XX--\r\n"
         );
-        let p = parse(raw.as_bytes(), None);
+        let p = parse(raw.as_bytes());
         assert_eq!(p.attachments.len(), 1, "{:?}", p.attachments);
         assert_eq!(p.attachments[0].name, "propuesta.pdf");
         assert_eq!(text_of(&p.body[0]), "Mira el PDF.");
     }
 
     #[test]
-    fn truncated_messages_say_so() {
-        let p = parse(b"From: a@b.com\r\nSubject: x\r\n\r\nhola\r\n", Some(5 * 1024 * 1024));
-        assert!(matches!(p.body.last(), Some(Block::Quote(q)) if q.contains("5.0 MB") && q.starts_with("Texto de")), "{:?}", p.body);
-    }
-
-    #[test]
     fn garbage_does_not_panic() {
-        let p = parse(b"", None);
+        let p = parse(b"");
         assert!(!p.head.subject.is_empty());
-        let p = parse(&[0xff, 0xfe, 0x00, 0x01], None);
+        let p = parse(&[0xff, 0xfe, 0x00, 0x01]);
         assert!(!p.body.is_empty());
     }
 

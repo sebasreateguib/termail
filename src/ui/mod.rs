@@ -18,14 +18,15 @@ use ratatui::widgets::{Block, BorderType, Padding};
 
 use crate::app::{App, Focus, Overlay};
 use crate::model::Folder;
+use crate::sync::{self, Phase};
 use crate::theme::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     frame.buffer_mut().set_style(area, Style::new().bg(BG).fg(TEXT));
 
-    if let Some(progress) = app.splash_progress() {
-        splash::draw(frame, area, app, progress);
+    if let Some(view) = app.splash_view() {
+        splash::draw(frame, area, app, &view);
         return;
     }
 
@@ -157,10 +158,20 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
             Span::styled(format!("{unread} sin leer   "), Style::new().fg(SUBTEXT)),
         ]);
     }
-    right.extend([
-        Span::styled("⟳ ", Style::new().fg(GREEN)),
-        Span::styled("sincronizado hace 1 min ", Style::new().fg(MUTED)),
-    ]);
+    match &app.sync.phase {
+        Phase::Loading => right.extend([
+            Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
+            Span::styled(format!("{} ", app.sync.status), Style::new().fg(SUBTEXT)),
+        ]),
+        Phase::Done => right.extend([
+            Span::styled("⟳ ", Style::new().fg(GREEN)),
+            Span::styled(format!("sincronizado {} ", sync::ago(app.sync.synced_at)), Style::new().fg(MUTED)),
+        ]),
+        Phase::Failed(message) => right.extend([
+            Span::styled("✗ ", Style::new().fg(RED)),
+            Span::styled(format!("sin conexión: {} ", text::truncate(message, 48)), Style::new().fg(RED)),
+        ]),
+    }
 
     // Si no cabe todo, se quita primero el aviso de remitentes nuevos.
     let width_of = |v: &[Span]| v.iter().map(|s| text::width(&s.content)).sum::<usize>();

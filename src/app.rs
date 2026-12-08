@@ -10,12 +10,14 @@ use jiff::ZonedDateTime;
 use crate::backend::Mailbox;
 use crate::dates;
 use crate::model::{Account, Attachment, Block, Email, Folder, Label, Newsletter, SubStatus};
+use crate::sync::{FullTexts, Sync};
+use crate::worker::Worker;
 
 /// Tiempo que tienes para deshacer un envío.
 pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
 
-/// Duración de la pantalla de inicio. En la versión real durará lo que tarde
-/// la primera sincronización.
+/// Duración de la pantalla de inicio con datos de prueba. Con una cuenta real dura
+/// lo que tarde en llegar el primer trozo de la bandeja.
 pub const SPLASH_TIME: Duration = Duration::from_millis(2200);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,6 +104,12 @@ pub struct App {
     pub total_mails: u32,
     pub emails: Vec<Email>,
     pub newsletters: Vec<Newsletter>,
+    /// Las newsletters ya vienen dadas (datos de prueba); si no, se calculan de los correos.
+    pub newsletters_fixed: bool,
+    /// El hilo que habla con el servidor, si hay una cuenta real.
+    pub worker: Option<Worker>,
+    pub sync: Sync,
+    pub fulltext: FullTexts,
     pub sidebar: Vec<SidebarItem>,
     pub sidebar_idx: usize,
     pub focus: Focus,
@@ -140,6 +148,10 @@ impl App {
             total_mails: mailbox.overview.total_mails,
             emails,
             newsletters: mailbox.newsletters,
+            newsletters_fixed: true,
+            worker: None,
+            sync: Sync::demo(),
+            fulltext: FullTexts::default(),
             sidebar,
             sidebar_idx: 0,
             focus: Focus::List,
@@ -210,12 +222,6 @@ impl App {
         self.current_index().map(|i| &self.emails[i])
     }
 
-    /// Progreso de la pantalla de inicio (0 a 1), mientras se muestra.
-    pub fn splash_progress(&self) -> Option<f32> {
-        self.splash
-            .map(|start| (start.elapsed().as_secs_f32() / SPLASH_TIME.as_secs_f32()).min(1.0))
-    }
-
     pub fn undo_remaining(&self) -> Option<f32> {
         self.pending.as_ref().map(|p| {
             let left = UNDO_WINDOW.saturating_sub(p.started.elapsed());
@@ -229,7 +235,10 @@ impl App {
     pub fn tick(&mut self) {
         self.frame = (self.started.elapsed().as_millis() / 90) as u64;
 
-        if self.splash.is_some_and(|s| s.elapsed() >= SPLASH_TIME) {
+        self.poll_worker();
+        self.request_full_text();
+
+        if self.splash.is_some_and(|s| self.splash_finished(s)) {
             self.splash = None;
         }
 
@@ -243,7 +252,7 @@ impl App {
         }
     }
 
-    fn toast(&mut self, message: impl Into<String>, kind: ToastKind) {
+    pub(crate) fn toast(&mut self, message: impl Into<String>, kind: ToastKind) {
         self.toast = Some(Toast {
             message: message.into(),
             kind,
@@ -683,6 +692,7 @@ impl App {
                 to: draft.to.clone(),
                 subject: subject.clone(),
                 preview,
+                uid: 0,
                 received_at: self.now.timestamp(),
                 unread: false,
                 starred: false,
@@ -690,6 +700,7 @@ impl App {
                 attachments: draft.attachments.clone(),
                 newsletter: false,
                 body: vec![Block::Text(draft.body.clone())],
+                partial: None,
             },
         );
         // Al insertar al principio, la selección se desplaza una posición.
