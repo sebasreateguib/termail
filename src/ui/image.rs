@@ -14,7 +14,7 @@ use std::f32::consts::PI;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::mock::Picture;
+use crate::model::Picture;
 
 type Rgb = (f32, f32, f32);
 

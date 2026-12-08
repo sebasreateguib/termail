@@ -1,6 +1,8 @@
 mod app;
+mod backend;
 mod fuzzy;
 mod mock;
+mod model;
 mod snapshot;
 mod theme;
 mod ui;
@@ -12,6 +14,7 @@ use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::DefaultTerminal;
 
 use app::App;
+use backend::Mailbox;
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -19,11 +22,13 @@ fn main() -> io::Result<()> {
         return snapshot::run(&args[2..]);
     }
 
-    ratatui::run(run)
+    // Mientras no haya backend IMAP, la interfaz se alimenta con datos de prueba.
+    let mailbox = backend::load_blocking(&mock::MockBackend)?;
+    ratatui::run(|terminal| run(terminal, mailbox))
 }
 
-fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
-    let mut app = App::new();
+fn run(terminal: &mut DefaultTerminal, mailbox: Mailbox) -> io::Result<()> {
+    let mut app = App::new(mailbox);
     while !app.quit {
         app.tick();
         terminal.draw(|frame| ui::draw(frame, &mut app))?;

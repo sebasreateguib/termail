@@ -9,7 +9,7 @@ use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarStat
 
 use super::{image, logo, panel, text};
 use crate::app::{App, Focus};
-use crate::mock::{Block, Email, Folder};
+use crate::model::{Block, Email, Folder};
 use crate::theme::*;
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -104,12 +104,12 @@ fn build(e: &Email, w: usize, frame: u64) -> Vec<Line<'static>> {
         .to_uppercase();
     let avatar = Span::styled(
         format!(" {initials:<2} "),
-        Style::new().fg(BG).bg(avatar_color(e.from)).add_modifier(Modifier::BOLD),
+        Style::new().fg(BG).bg(avatar_color(&e.from)).add_modifier(Modifier::BOLD),
     );
     let mut left = vec![avatar, Span::raw("  "), Span::styled(e.from.to_string(), Style::new().fg(TEXT).add_modifier(Modifier::BOLD))];
-    let date = Span::styled(e.date, Style::new().fg(MUTED));
+    let date = Span::styled(e.date.clone(), Style::new().fg(MUTED));
     let addr = format!("  <{}>", e.addr);
-    if text::width(e.from) + text::width(&addr) + text::width(e.date) + 8 < w {
+    if text::width(&e.from) + text::width(&addr) + text::width(&e.date) + 8 < w {
         left.push(Span::styled(addr.clone(), Style::new().fg(MUTED)));
         out.push(text::spread(left, vec![date], w));
     } else {
@@ -308,7 +308,7 @@ fn build(e: &Email, w: usize, frame: u64) -> Vec<Line<'static>> {
 }
 
 /// Tabla de un correo HTML.
-fn table(out: &mut Vec<Line<'static>>, headers: &[&str], rows: &[Vec<&str>], w: usize) {
+fn table(out: &mut Vec<Line<'static>>, headers: &[String], rows: &[Vec<String>], w: usize) {
     let cols = headers.len();
     let mut widths: Vec<usize> = headers.iter().map(|h| text::width(h)).collect();
     for row in rows {

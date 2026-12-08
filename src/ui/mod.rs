@@ -17,7 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding};
 
 use crate::app::{App, Focus, Overlay};
-use crate::mock::{self, Folder};
+use crate::model::Folder;
 use crate::theme::*;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -133,7 +133,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
     let mut left = vec![
         Span::styled(" ◆ termail ", Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
         Span::raw("  "),
-        Span::styled(mock::ACCOUNT, Style::new().fg(SUBTEXT)),
+        Span::styled(app.account.address.clone(), Style::new().fg(SUBTEXT)),
     ];
     let screener = app.unread_in(crate::app::SidebarItem::Folder(Folder::Screener));
     if screener > 0 && !compact {

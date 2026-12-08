@@ -30,7 +30,8 @@ fn typing(app: &mut App, s: &str) {
 }
 
 fn setup(scene: &str) -> App {
-    let mut app = App::new();
+    let mailbox = crate::backend::load_blocking(&crate::mock::MockBackend).expect("datos de prueba");
+    let mut app = App::new(mailbox);
     app.splash = None;
     match scene {
         "splash" => {

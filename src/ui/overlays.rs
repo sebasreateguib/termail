@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
 use super::text;
 use crate::app::{App, ComposeField, ComposeState, NewslettersState, Overlay, SearchState, ToastKind};
-use crate::mock::{self, SubStatus};
+use crate::model::SubStatus;
 use crate::theme::*;
 
 /// Oscurece lo que hay detrás de una ventana flotante.
@@ -137,7 +137,7 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
                 Style::new().fg(SUBTEXT)
             };
             let mut left = vec![Span::raw(" ")];
-            left.extend(text::highlighted(e.from, &hit.from_hits, from_style, hl));
+            left.extend(text::highlighted(&e.from, &hit.from_hits, from_style, hl));
             let right = vec![
                 Span::styled(format!(" {} ", e.folder.short()), Style::new().fg(SUBTEXT).bg(blend(BG_RAISED, MUTED, 0.25))),
                 Span::styled(format!("  {:>5}", e.time), Style::new().fg(MUTED)),
@@ -256,7 +256,7 @@ fn newsletters(frame: &mut Frame, area: Rect, app: &App, s: &NewslettersState) {
 
         let line = Line::from(vec![
             mark,
-            Span::styled(format!("{:<name_w$}", text::truncate(n.name, name_w - 1)), name_style),
+            Span::styled(format!("{:<name_w$}", text::truncate(&n.name, name_w - 1)), name_style),
             Span::styled(bar, Style::new().fg(bar_color)),
             Span::raw(" ".repeat(bar_pad + 2)),
             Span::styled(format!("{:>7}", n.count), Style::new().fg(if off { MUTED } else { TEXT })),
@@ -319,7 +319,7 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
     frame.render_widget(
         Line::from(vec![
             Span::styled(format!("{:<9}", "De"), Style::new().fg(MUTED)),
-            Span::styled(mock::ACCOUNT, Style::new().fg(SUBTEXT)),
+            Span::styled(app.account.address.clone(), Style::new().fg(SUBTEXT)),
         ]),
         from,
     );

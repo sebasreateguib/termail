@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 
 use super::{panel, text};
 use crate::app::{App, Focus, SidebarItem};
-use crate::mock::Folder;
+use crate::model::Folder;
 use crate::theme::*;
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {

@@ -9,7 +9,6 @@ use ratatui::widgets::Paragraph;
 
 use super::{logo, text};
 use crate::app::App;
-use crate::mock;
 use crate::theme::*;
 
 /// En el prototipo es inventado. En la versión real será lo que haya en el
@@ -66,7 +65,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, progress: f32) {
         Line::from(bar),
         Line::from(vec![
             Span::styled(text::thousands(count), Style::new().fg(TEXT)),
-            Span::styled(format!(" / {} correos · {}", text::thousands(TOTAL_MAILS), mock::ACCOUNT), Style::new().fg(MUTED)),
+            Span::styled(format!(" / {} correos · {}", text::thousands(TOTAL_MAILS), app.account.address), Style::new().fg(MUTED)),
         ]),
     ]);
 

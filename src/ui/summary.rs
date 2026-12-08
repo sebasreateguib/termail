@@ -8,7 +8,8 @@ use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 
 use super::text;
 use crate::app::{App, SidebarItem};
-use crate::mock::{self, Folder, Group, SubStatus};
+use crate::mock;
+use crate::model::{Folder, Group, SubStatus};
 use crate::theme::*;
 
 const BARS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];

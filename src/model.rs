@@ -1,0 +1,179 @@
+//! Tipos de dominio: lo que la interfaz sabe del correo.
+//!
+//! No dependen de ningún backend. Cada backend (IMAP, datos de prueba…) se
+//! encarga de traducir lo suyo a estos tipos.
+
+use ratatui::style::Color;
+
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Folder {
+    Inbox,
+    Screener,
+    Starred,
+    Sent,
+    Drafts,
+    Archive,
+    Spam,
+    Trash,
+}
+
+impl Folder {
+    pub const ALL: [Folder; 8] = [
+        Folder::Inbox,
+        Folder::Screener,
+        Folder::Starred,
+        Folder::Sent,
+        Folder::Drafts,
+        Folder::Archive,
+        Folder::Spam,
+        Folder::Trash,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Folder::Inbox => "Bandeja de entrada",
+            Folder::Screener => "Nuevos remitentes",
+            Folder::Starred => "Destacados",
+            Folder::Sent => "Enviados",
+            Folder::Drafts => "Borradores",
+            Folder::Archive => "Archivo",
+            Folder::Spam => "Spam",
+            Folder::Trash => "Papelera",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Folder::Inbox => "Bandeja",
+            Folder::Screener => "Nuevos",
+            Folder::Starred => "Destacados",
+            Folder::Sent => "Enviados",
+            Folder::Drafts => "Borradores",
+            Folder::Archive => "Archivo",
+            Folder::Spam => "Spam",
+            Folder::Trash => "Papelera",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Label {
+    Work,
+    Personal,
+    Bills,
+}
+
+impl Label {
+    pub const ALL: [Label; 3] = [Label::Work, Label::Personal, Label::Bills];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Label::Work => "Trabajo",
+            Label::Personal => "Personal",
+            Label::Bills => "Facturas",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            Label::Work => theme::ACCENT,
+            Label::Personal => theme::GREEN,
+            Label::Bills => theme::YELLOW,
+        }
+    }
+}
+
+/// En qué grupo de fechas aparece el correo en la lista.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Earlier,
+}
+
+impl Group {
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Today => "HOY",
+            Group::Yesterday => "AYER",
+            Group::ThisWeek => "ESTA SEMANA",
+            Group::Earlier => "ANTES",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Attachment {
+    pub name: String,
+    pub size: String,
+}
+
+/// Imágenes de prueba. Se dibujan por código (no son archivos reales) para
+/// mostrar cómo se verían las imágenes de los correos en la terminal.
+#[derive(Clone, Copy, Debug)]
+pub enum Picture {
+    /// Un atardecer en el mar, animado como si fuera un GIF.
+    Sunset,
+    /// Montañas nevadas, imagen fija.
+    Andes,
+}
+
+/// Bloques del cuerpo de un correo, ya interpretados (texto, HTML, imágenes).
+#[derive(Clone, Debug)]
+pub enum Block {
+    Text(String),
+    Heading(String),
+    /// Cabecera de color de una newsletter en HTML.
+    Banner { title: String, subtitle: String, color: Color },
+    Image { name: String, picture: Picture, rows: u16, animated: bool },
+    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+    Quote(String),
+    /// Botón de un correo HTML; el número es el enlace al que apunta.
+    Button(String, usize),
+    Links(Vec<String>),
+    List(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Email {
+    pub folder: Folder,
+    pub from: String,
+    pub addr: String,
+    pub to: String,
+    pub subject: String,
+    pub preview: String,
+    pub time: String,
+    pub date: String,
+    pub group: Group,
+    pub unread: bool,
+    pub starred: bool,
+    pub labels: Vec<Label>,
+    pub attachments: Vec<Attachment>,
+    pub newsletter: bool,
+    pub body: Vec<Block>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SubStatus {
+    Subscribed,
+    Unsubscribed,
+}
+
+#[derive(Clone, Debug)]
+pub struct Newsletter {
+    pub name: String,
+    pub addr: String,
+    pub count: u32,
+    pub frequency: String,
+    pub status: SubStatus,
+    pub marked: bool,
+}
+
+/// La cuenta con la que se inició sesión.
+#[derive(Clone, Debug)]
+pub struct Account {
+    pub address: String,
+}

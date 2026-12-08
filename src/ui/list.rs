@@ -8,7 +8,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{panel, text};
 use crate::app::{App, Focus, SidebarItem};
-use crate::mock::{Folder, Group};
+use crate::model::{Folder, Group};
 use crate::theme::*;
 
 enum Row {
@@ -182,7 +182,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
                     right.push(Span::styled("★ ", Style::new().fg(YELLOW)));
                 }
                 let time_style = if e.unread { Style::new().fg(ACCENT) } else { Style::new().fg(MUTED) };
-                right.push(Span::styled(e.time, time_style));
+                right.push(Span::styled(e.time.clone(), time_style));
 
                 let right_w: usize = right.iter().map(|s| text::width(&s.content)).sum();
                 let from = text::truncate(&who, w.saturating_sub(2 + right_w + 2));

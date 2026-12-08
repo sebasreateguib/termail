@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::fuzzy;
-use crate::mock::{self, Attachment, Block, Email, Folder, Label, Newsletter, SubStatus};
+use crate::backend::Mailbox;
+use crate::model::{Account, Attachment, Block, Email, Folder, Group, Label, Newsletter, SubStatus};
 
 /// Tiempo que tienes para deshacer un envío.
 pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
@@ -89,6 +90,7 @@ pub struct PendingSend {
 }
 
 pub struct App {
+    pub account: Account,
     pub emails: Vec<Email>,
     pub newsletters: Vec<Newsletter>,
     pub sidebar: Vec<SidebarItem>,
@@ -112,15 +114,16 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(mailbox: Mailbox) -> Self {
         let sidebar = Folder::ALL
             .iter()
             .map(|&f| SidebarItem::Folder(f))
             .chain(Label::ALL.iter().map(|&l| SidebarItem::Label(l)))
             .collect();
         Self {
-            emails: mock::emails(),
-            newsletters: mock::newsletters(),
+            account: mailbox.account,
+            emails: mailbox.emails,
+            newsletters: mailbox.newsletters,
             sidebar,
             sidebar_idx: 0,
             focus: Focus::List,
@@ -399,7 +402,7 @@ impl App {
 
     fn screen(&mut self, accept: bool) {
         self.with_current(|app, i| {
-            let name = app.emails[i].from;
+            let name = app.emails[i].from.clone();
             if accept {
                 app.emails[i].folder = Folder::Inbox;
                 app.toast(format!("{name} ahora llega a tu bandeja"), ToastKind::Success);
@@ -431,7 +434,7 @@ impl App {
                 results.push(SearchHit { email: i, score: 0, from_hits: vec![], subject_hits: vec![], in_body: false });
                 continue;
             }
-            let from = fuzzy::fuzzy_match(q, e.from);
+            let from = fuzzy::fuzzy_match(q, &e.from);
             let subject = fuzzy::fuzzy_match(q, &e.subject);
             if from.is_some() || subject.is_some() {
                 let score = from.as_ref().map_or(i32::MIN, |m| m.0).max(subject.as_ref().map_or(i32::MIN, |m| m.0));
@@ -530,7 +533,7 @@ impl App {
                 match targets.len() {
                     0 => {}
                     1 => {
-                        let name = self.newsletters[targets[0]].name;
+                        let name = self.newsletters[targets[0]].name.clone();
                         self.toast(format!("Te diste de baja de {name}"), ToastKind::Success);
                     }
                     n => self.toast(format!("Te diste de baja de {n} newsletters"), ToastKind::Success),
@@ -538,7 +541,7 @@ impl App {
             }
             KeyCode::Char('A') => {
                 let n = &self.newsletters[state.selected];
-                let (name, addr, count) = (n.name, n.addr, n.count);
+                let (name, addr, count) = (n.name.clone(), n.addr.clone(), n.count);
                 for e in self.emails.iter_mut().filter(|e| e.from == name || e.addr == addr) {
                     if e.folder == Folder::Inbox {
                         e.folder = Folder::Archive;
@@ -602,7 +605,7 @@ impl App {
             }
             KeyCode::Char('a') if ctrl => {
                 if state.attachments.is_empty() {
-                    state.attachments.push(Attachment { name: "captura-termail.png".into(), size: "1.2 MB" });
+                    state.attachments.push(Attachment { name: "captura-termail.png".into(), size: "1.2 MB".into() });
                 } else {
                     state.attachments.clear();
                 }
@@ -644,8 +647,6 @@ impl App {
 
     /// Guarda el correo en "Enviados" (en el prototipo no se envía nada).
     fn deliver(&mut self, draft: ComposeState) {
-        // Solo en el prototipo: los datos de prueba usan &'static str.
-        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         let subject = if draft.subject.trim().is_empty() { "(sin asunto)".to_string() } else { draft.subject.clone() };
         let preview: String = draft.body.lines().next().unwrap_or("").chars().take(80).collect();
 
@@ -653,20 +654,20 @@ impl App {
             0,
             Email {
                 folder: Folder::Sent,
-                from: leak(draft.to.clone()),
-                addr: leak(draft.to.clone()),
-                to: leak(draft.to.clone()),
+                from: draft.to.clone(),
+                addr: draft.to.clone(),
+                to: draft.to.clone(),
                 subject: subject.clone(),
-                preview: leak(preview),
-                time: "ahora",
-                date: "hoy, ahora mismo",
-                group: mock::Group::Today,
+                preview,
+                time: "ahora".to_string(),
+                date: "hoy, ahora mismo".to_string(),
+                group: Group::Today,
                 unread: false,
                 starred: false,
                 labels: vec![],
                 attachments: draft.attachments.clone(),
                 newsletter: false,
-                body: vec![Block::Text(leak(draft.body.clone()))],
+                body: vec![Block::Text(draft.body.clone())],
             },
         );
         // Al insertar al principio, la selección se desplaza una posición.
@@ -687,7 +688,7 @@ fn field_mut(state: &mut ComposeState) -> &mut String {
 
 /// Todo el texto del cuerpo, para la búsqueda de texto completo.
 pub fn plain_text(e: &Email) -> String {
-    let mut out = String::from(e.preview);
+    let mut out = e.preview.clone();
     for block in &e.body {
         match block {
             Block::Text(s) | Block::Heading(s) | Block::Quote(s) => {
