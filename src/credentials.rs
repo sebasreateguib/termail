@@ -26,7 +26,11 @@ fn entry(user: &str) -> Result<Entry, Error> {
 
 /// `Ok(None)` si no hay nada guardado; error solo si el llavero falla.
 fn read(user: &str) -> Result<Option<String>, Error> {
-    match entry(user)?.get_password() {
+    read_from(SERVICE, user)
+}
+
+fn read_from(service: &str, user: &str) -> Result<Option<String>, Error> {
+    match Entry::new(service, user)?.get_password() {
         Ok(v) => Ok(Some(v)),
         Err(Error::NoEntry) => Ok(None),
         Err(e) => Err(e),
@@ -57,6 +61,14 @@ pub fn forget_default() -> Result<Option<String>, Error> {
     remove(&address)?;
     remove(DEFAULT_ACCOUNT)?;
     Ok(Some(address))
+}
+
+/// Solo lectura de la sesión REAL (servicio `termail`), para las pruebas que
+/// usan la cuenta de verdad. Las demás pruebas usan `termail-test`.
+#[cfg(test)]
+pub fn load_real_default() -> Result<Option<Credentials>, Error> {
+    let Some(address) = read_from("termail", DEFAULT_ACCOUNT)? else { return Ok(None) };
+    Ok(read_from("termail", &address)?.map(|password| Credentials { address, password }))
 }
 
 #[cfg(test)]

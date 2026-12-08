@@ -11,7 +11,7 @@ use crate::imap;
 use crate::provider::{self, Provider};
 
 /// Imprime el error y termina con código 1.
-fn fail(message: impl std::fmt::Display) -> ! {
+pub fn fail(message: impl std::fmt::Display) -> ! {
     eprintln!("✗ {message}");
     std::process::exit(1);
 }

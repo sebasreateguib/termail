@@ -53,6 +53,7 @@ Para iniciar sesión se usa una **contraseña de aplicación**, que se guarda en
 | `mail-parser` | Separar el mensaje MIME en texto, HTML y adjuntos para mostrarlo |
 | `ratatui` + `crossterm` | Dibujar la interfaz en la terminal y leer el teclado |
 | `keyring` | Guardar la contraseña de aplicación en el llavero del sistema, no en un archivo de texto |
+| `jiff` | Fechas y zonas horarias: "hoy, 10:42", "ayer", agrupar por día |
 
 ### Previstas para las funcionalidades
 
@@ -127,7 +128,7 @@ enum Auth {
 
 ## Hoja de ruta
 
-- [ ] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano.
+- [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Solo lectura, con Gmail; los últimos 100 correos de la bandeja.)*
 - [ ] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos.
 - [ ] **Fase 2, búsqueda:** caché en SQLite, sincronización y búsqueda instantánea.
 - [ ] **Fase 3, ordenar la bandeja:** baja de newsletters en bloque, filtro de remitentes nuevos, deshacer envío.
@@ -143,6 +144,7 @@ enum Auth {
 ```sh
 cargo run -- login tu@gmail.com   # pide la contraseña de aplicación (no se muestra)
 cargo run -- logout               # borra la contraseña del llavero
+cargo run -- folders              # las carpetas del servidor y cuál es cuál en termail
 ```
 
 `login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
@@ -150,7 +152,8 @@ cargo run -- logout               # borra la contraseña del llavero
 ## Desarrollo
 
 ```sh
-cargo run                    # interfaz con datos de prueba
+cargo run                    # tu correo (si hay sesión iniciada) o datos de prueba
+cargo run -- --mock          # siempre con datos de prueba
 cargo test                    # pruebas
 cargo test -- --ignored       # además, las que usan red y el llavero
 ```
