@@ -25,7 +25,11 @@ pub fn run() -> io::Result<()> {
                 Ok(n) => n.to_string(),
                 Err(_) => "—".to_string(),
             };
-            let mapped = r.folder.map(|f| f.name()).unwrap_or("(no se carga)");
+            let mapped = match r.folder {
+                Some(f) => f.name(),
+                None if backend.all_mail() == Some(r.name.as_str()) => "(no se carga; al archivar, los correos van aquí)",
+                None => "(no se carga)",
+            };
             println!("  {:<34} {:>7}   →  {mapped}", r.name, count);
         }
         backend.close().await;

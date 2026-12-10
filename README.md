@@ -128,8 +128,9 @@ enum Auth {
 
 ## Hoja de ruta
 
-- [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Solo lectura, con Gmail. La interfaz sale en cuanto llegan los 50 correos más recientes de la bandeja; el resto (hasta 200 en la bandeja y 30 por carpeta) se descarga en segundo plano, y el texto completo de un correo largo se pide al abrirlo.)*
-- [ ] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos.
+- [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Con Gmail. La interfaz sale en cuanto llegan los 50 correos más recientes de la bandeja; el resto (hasta 200 en la bandeja y 30 por carpeta) se descarga en segundo plano, y el texto completo de un correo largo se pide al abrirlo.)*
+- [x] **Acciones sincronizadas:** leído/no leído, destacar, archivar y papelera se guardan en Gmail.
+- [ ] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos. *(Ya se envía y se responde en el mismo hilo, por SMTP; faltan reenviar, los adjuntos y guardar borradores.)*
 - [ ] **Fase 2, búsqueda:** caché en SQLite, sincronización y búsqueda instantánea.
 - [ ] **Fase 3, ordenar la bandeja:** baja de newsletters en bloque, filtro de remitentes nuevos, deshacer envío.
 - [ ] **Fase 4, visor:** imágenes, GIFs animados y visor de HTML.
@@ -149,7 +150,7 @@ cargo run -- folders              # las carpetas del servidor y cuál es cuál e
 
 `login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
 
-Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. De momento las acciones (archivar, destacar, enviar…) solo cambian la vista local; todavía no se sincronizan con Gmail.
+Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «guardando en el servidor…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría. Darse de baja de newsletters sigue siendo solo local.
 
 ## Desarrollo
 
@@ -159,5 +160,7 @@ cargo run -- --mock          # siempre con datos de prueba
 cargo test                    # pruebas
 cargo test -- --ignored       # además, las que usan red y el llavero
 ```
+
+Entre las ignoradas, `real_account_changes_roundtrip` y `real_account_sends_to_itself` escriben en tu cuenta de verdad: crean un correo de prueba (o se envían uno), comprueban marcas, archivar, papelera y envío contra Gmail, y lo borran al terminar.
 
 Requiere Rust 1.85 o superior (edición 2024).

@@ -188,27 +188,37 @@ impl crate::app::App {
                 self.sync.synced_at = Some(Instant::now());
             }
             Event::FullText { folder, uid, result } => self.apply_full_text(folder, uid, result),
+            Event::Changed { id, result } => self.apply_changed(id, result),
             Event::Failed(message) => {
+                self.fail_pending(&message);
                 self.toast(format!("Sin conexión: {message}"), ToastKind::Warning);
                 self.sync.phase = Phase::Failed(message);
             }
-            Event::Closed => {}
+            // El hilo terminó: lo que quedara pendiente ya no lo va a hacer nadie.
+            Event::Closed => self.fail_pending("se cerró la conexión con el servidor"),
         }
     }
 
     /// Añade correos nuevos sin mover la selección de sitio ni repetir ninguno.
-    fn merge(&mut self, new: Vec<Email>) {
-        let selected = self.current().filter(|e| e.uid != 0).map(|e| (e.folder, e.uid));
+    pub(crate) fn merge(&mut self, new: Vec<Email>) {
+        let selected = self.current().map(|e| e.id);
         let known: HashSet<(Folder, u32)> = self.emails.iter().map(|e| (e.folder, e.uid)).collect();
         // Si llega correo mientras se carga, los números de posición se corren y un
-        // mismo mensaje puede venir en dos trozos.
-        self.emails.extend(new.into_iter().filter(|e| e.uid == 0 || !known.contains(&(e.folder, e.uid))));
+        // mismo mensaje puede venir en dos trozos. Y uno que el usuario acaba de mover
+        // puede llegar todavía desde su carpeta vieja.
+        let fresh: Vec<Email> = new
+            .into_iter()
+            .filter(|e| e.uid == 0 || !(known.contains(&(e.folder, e.uid)) || self.changes.is_gone(e.folder, e.uid)))
+            .collect();
+        for mut e in fresh {
+            e.id = self.new_email_id();
+            self.emails.push(e);
+        }
         self.emails.sort_by_key(|e| std::cmp::Reverse(e.received_at));
-        if let Some(key) = selected {
-            let pos = self.visible().iter().position(|&i| (self.emails[i].folder, self.emails[i].uid) == key);
-            if let Some(pos) = pos {
-                self.list_idx = pos;
-            }
+        if let Some(id) = selected
+            && let Some(pos) = self.visible().iter().position(|&i| self.emails[i].id == id)
+        {
+            self.list_idx = pos;
         }
     }
 
@@ -350,6 +360,7 @@ mod tests {
 
     fn email(uid: u32, folder: Folder, minutes_ago: i64) -> Email {
         Email {
+            id: 0,
             folder,
             uid,
             from: format!("Remitente {uid}"),
@@ -365,6 +376,7 @@ mod tests {
             newsletter: false,
             body: vec![Block::Text("principio".into())],
             partial: None,
+            message_id: None,
         }
     }
 
@@ -403,7 +415,9 @@ mod tests {
         cut.partial = Some(300_000);
         let mut app = mock_app(Plan::default());
         tick_until(&mut app, |a| a.sync.phase == Phase::Done);
-        app.merge(vec![cut]); // el más reciente: queda seleccionado en la bandeja
+        app.merge(vec![cut]);
+        // La selección se queda donde estaba: se elige el correo cortado.
+        app.list_idx = app.visible().iter().position(|&i| app.emails[i].uid == 42).unwrap();
         assert_eq!(app.current().unwrap().uid, 42);
 
         // Aún no se ha pedido: avisa de que solo se ve el principio.

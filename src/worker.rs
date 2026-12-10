@@ -7,8 +7,9 @@
 //! Primero carga lo más reciente de la bandeja, para que la interfaz pueda
 //! mostrarse enseguida; después el resto, poco a poco. Entre un trozo y otro
 //! atiende las peticiones que hayan llegado (por ejemplo, el texto completo de un
-//! correo que se acaba de abrir).
+//! correo que se acaba de abrir, o archivar uno).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::mpsc;
 use std::thread;
@@ -17,13 +18,22 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::backend::{BackendError, MailBackend, Overview, Text};
+use crate::backend::{BackendError, MailBackend, Mark, Outgoing, Overview, Text};
 use crate::model::{Account, Email, Folder};
 
 #[derive(Debug)]
 pub enum Request {
     /// El texto completo de un correo.
     FullText { folder: Folder, uid: u32 },
+    /// Un cambio que pidió el usuario. La respuesta llega como [`Event::Changed`] con el mismo `id`.
+    Change { id: u64, change: Change },
+}
+
+#[derive(Clone, Debug)]
+pub enum Change {
+    Mark { folder: Folder, uids: Vec<u32>, mark: Mark, on: bool },
+    Move { from: Folder, uids: Vec<u32>, to: Folder },
+    Send(Outgoing),
 }
 
 #[derive(Debug)]
@@ -39,6 +49,9 @@ pub enum Event {
     /// Terminó la carga inicial.
     Done,
     FullText { folder: Folder, uid: u32, result: Result<Text, String> },
+    /// Cómo salió un [`Request::Change`]. Si fue un movimiento, trae los pares
+    /// (uid viejo, uid nuevo) que haya dicho el servidor; si no, va vacío.
+    Changed { id: u64, result: Result<Vec<(u32, u32)>, String> },
     /// Algo salió mal y no se puede seguir (sin conexión, contraseña rechazada…).
     Failed(String),
     /// El hilo terminó y cerró la sesión.
@@ -73,8 +86,10 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn request(&self, request: Request) {
-        let _ = self.requests.send(request);
+    /// `false` si el hilo ya terminó (por ejemplo, porque se perdió la conexión) y
+    /// nadie va a atender la petición.
+    pub fn request(&self, request: Request) -> bool {
+        self.requests.send(request).is_ok()
     }
 
     /// Todo lo que ha llegado desde la última vez, sin esperar.
@@ -118,6 +133,8 @@ where
 struct Channel {
     events: mpsc::Sender<Event>,
     requests: UnboundedReceiver<Request>,
+    /// Cuántos correos ha sacado el usuario de cada carpeta mientras se cargaba.
+    removed: HashMap<Folder, u32>,
 }
 
 impl Channel {
@@ -137,11 +154,25 @@ impl Channel {
         }
     }
 
-    async fn serve<B: MailBackend>(&self, backend: &B, request: Request) {
+    async fn serve<B: MailBackend>(&mut self, backend: &B, request: Request) {
         match request {
             Request::FullText { folder, uid } => {
                 let result = backend.full_text(folder, uid).await.map_err(|e| e.to_string());
                 self.send(Event::FullText { folder, uid, result });
+            }
+            Request::Change { id, change } => {
+                let result = match change {
+                    Change::Mark { folder, uids, mark, on } => backend.set_mark(folder, &uids, mark, on).await.map(|()| vec![]),
+                    Change::Move { from, uids, to } => {
+                        let moved = backend.move_to(from, &uids, to).await;
+                        if moved.is_ok() && from != to {
+                            *self.removed.entry(from).or_default() += uids.len() as u32;
+                        }
+                        moved
+                    }
+                    Change::Send(message) => backend.send(&message).await.map(|()| vec![]),
+                };
+                self.send(Event::Changed { id, result: result.map_err(|e| e.to_string()) });
             }
         }
     }
@@ -153,7 +184,7 @@ where
     Fut: Future<Output = crate::backend::Result<B>>,
     F: FnOnce() -> Fut,
 {
-    let mut ch = Channel { events, requests };
+    let mut ch = Channel { events, requests, removed: HashMap::new() };
     ch.send(Event::Status("Conectando…".into()));
     let backend = match connect().await {
         Ok(b) => b,
@@ -188,6 +219,7 @@ async fn load<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel) -> Res
     for folder in folders {
         let (limit, chunk) = plan.for_folder(folder);
         ch.send(Event::Status(format!("Descargando {}…", folder.name())));
+        ch.removed.clear();
         let mut skip = 0;
         while skip < limit {
             let page = backend.emails(folder, skip, chunk.min(limit - skip)).await?;
@@ -203,7 +235,11 @@ async fn load<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel) -> Res
             if !ch.serve_pending(backend).await {
                 return Ok(false);
             }
-            if got == 0 || skip >= page.total {
+            // Lo que el usuario sacó de esta carpeta ya no ocupa sitio en ella: sin esto,
+            // el siguiente trozo se saltaría tantos correos como se movieron.
+            let removed = ch.removed.remove(&folder).unwrap_or(0);
+            skip = skip.saturating_sub(removed);
+            if got == 0 || skip >= page.total.saturating_sub(removed) {
                 break;
             }
         }
@@ -291,6 +327,34 @@ mod tests {
             other => panic!("{other:?}"),
         }
         w.shutdown(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn changes_are_answered_with_their_id_and_failures_carry_the_reason() {
+        let w = mock_worker(Plan::default());
+        collect(&w, |e| matches!(e, Event::Done));
+        let change = |id, change| assert!(w.request(Request::Change { id, change }));
+        change(1, Change::Mark { folder: Folder::Inbox, uids: vec![5], mark: Mark::Seen, on: true });
+        change(2, Change::Move { from: Folder::Inbox, uids: vec![5, 6], to: Folder::Archive });
+        change(3, Change::Move { from: Folder::Inbox, uids: vec![MockBackend::MISSING_UID], to: Folder::Trash });
+        let events = collect(&w, |e| matches!(e, Event::Changed { id: 3, .. }));
+        let results: Vec<_> = events.iter().filter_map(|e| match e { Event::Changed { id, result } => Some((*id, result.clone())), _ => None }).collect();
+        assert_eq!(results[0], (1, Ok(vec![])));
+        assert_eq!(results[1], (2, Ok(vec![(5, 1005), (6, 1006)])));
+        assert!(matches!(&results[2], (3, Err(m)) if m.contains("ya no existe")), "{results:?}");
+        w.shutdown(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_request_to_a_finished_worker_says_so() {
+        let w = spawn::<MockBackend, _, _>(Plan::default(), || async { Err(BackendError("sin red".into())) });
+        collect(&w, |e| matches!(e, Event::Closed));
+        // El hilo terminó: la petición no la va a atender nadie.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while w.request(Request::FullText { folder: Folder::Inbox, uid: 1 }) {
+            assert!(Instant::now() < deadline, "el worker sigue aceptando peticiones");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

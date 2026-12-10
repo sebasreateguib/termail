@@ -23,10 +23,33 @@ impl std::error::Error for BackendError {}
 
 pub type Result<T> = std::result::Result<T, BackendError>;
 
-/// Lo que ofrece una fuente de correo (por ahora, solo lectura).
+/// Una marca de un mensaje que el usuario puede poner o quitar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mark {
+    /// Leído.
+    Seen,
+    /// Destacado (en Gmail, la estrella).
+    Flagged,
+}
+
+/// Un correo para enviar.
+#[derive(Clone, Debug)]
+pub struct Outgoing {
+    /// Una o varias direcciones separadas por comas.
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+    /// El `Message-ID` (sin `<>`) del correo al que responde, si es una respuesta.
+    pub in_reply_to: Option<String>,
+}
+
+/// Lo que ofrece una fuente de correo.
 ///
 /// Está pensado para cargar poco a poco: la interfaz pide primero lo más reciente
 /// y el resto después, sin esperar a tenerlo todo.
+///
+/// Leer nunca cambia nada en el servidor. Solo cambian algo `set_mark`, `move_to` y
+/// `send`, y solo porque el usuario lo pidió.
 pub trait MailBackend {
     async fn account(&self) -> Result<Account>;
     /// Cifras para la pantalla de inicio y el resumen.
@@ -39,6 +62,12 @@ pub trait MailBackend {
     async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page>;
     /// El texto entero de un mensaje (`emails` puede traer solo el principio).
     async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text>;
+    /// Pone (`on`) o quita una marca a unos mensajes de una carpeta.
+    async fn set_mark(&self, folder: Folder, uids: &[u32], mark: Mark, on: bool) -> Result<()>;
+    /// Mueve unos mensajes a otra carpeta. Devuelve los pares (uid viejo, uid nuevo)
+    /// que diga el servidor; puede que no diga todos, o ninguno.
+    async fn move_to(&self, from: Folder, uids: &[u32], to: Folder) -> Result<Vec<(u32, u32)>>;
+    async fn send(&self, message: &Outgoing) -> Result<()>;
     /// Cierra la sesión.
     async fn close(self);
 }
@@ -162,6 +191,7 @@ mod tests {
 
     fn mail(addr: &str, name: &str, day: i8, newsletter: bool, folder: Folder) -> Email {
         Email {
+            id: 0,
             folder,
             uid: 0,
             from: name.into(),
@@ -177,6 +207,7 @@ mod tests {
             newsletter,
             body: vec![],
             partial: None,
+            message_id: None,
         }
     }
 

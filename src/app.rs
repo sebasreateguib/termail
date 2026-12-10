@@ -7,7 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::fuzzy;
 use jiff::ZonedDateTime;
 
-use crate::backend::Mailbox;
+use crate::backend::{Mailbox, Mark};
+use crate::changes::Changes;
 use crate::dates;
 use crate::model::{Account, Attachment, Block, Email, Folder, Label, Newsletter, SubStatus};
 use crate::sync::{FullTexts, Sync};
@@ -66,6 +67,8 @@ pub struct ComposeState {
     pub body: String,
     pub field: ComposeField,
     pub attachments: Vec<Attachment>,
+    /// Si es una respuesta, el `Message-ID` del correo al que responde.
+    pub in_reply_to: Option<String>,
 }
 
 pub enum Overlay {
@@ -110,6 +113,10 @@ pub struct App {
     pub worker: Option<Worker>,
     pub sync: Sync,
     pub fulltext: FullTexts,
+    /// Los cambios del usuario que van camino del servidor.
+    pub changes: Changes,
+    /// El último identificador local que se dio a un correo.
+    last_email_id: u64,
     pub sidebar: Vec<SidebarItem>,
     pub sidebar_idx: usize,
     pub focus: Focus,
@@ -135,6 +142,10 @@ impl App {
         // Los más recientes primero, sea cual sea el orden en que los dé el backend.
         let mut emails = mailbox.emails;
         emails.sort_by_key(|e| std::cmp::Reverse(e.received_at));
+        for (n, e) in emails.iter_mut().enumerate() {
+            e.id = n as u64 + 1;
+        }
+        let last_email_id = emails.len() as u64;
         // Solo se muestran las etiquetas que tienen algún correo.
         let sidebar = Folder::ALL
             .iter()
@@ -152,6 +163,8 @@ impl App {
             worker: None,
             sync: Sync::demo(),
             fulltext: FullTexts::default(),
+            changes: Changes::default(),
+            last_email_id,
             sidebar,
             sidebar_idx: 0,
             focus: Focus::List,
@@ -167,6 +180,12 @@ impl App {
             frame: 0,
             quit: false,
         }
+    }
+
+    /// Un identificador local para un correo nuevo.
+    pub(crate) fn new_email_id(&mut self) -> u64 {
+        self.last_email_id += 1;
+        self.last_email_id
     }
 
     // ── Consultas ───────────────────────────────────────────────────────
@@ -250,6 +269,8 @@ impl App {
             let pending = self.pending.take().unwrap();
             self.deliver(pending.draft);
         }
+
+        self.reopen_unsent();
     }
 
     pub(crate) fn toast(&mut self, message: impl Into<String>, kind: ToastKind) {
@@ -325,16 +346,20 @@ impl App {
             },
 
             KeyCode::Char('s') => self.with_current(|app, i| {
-                let e = &mut app.emails[i];
-                e.starred = !e.starred;
-                let msg = if e.starred { "Destacado ★" } else { "Ya no está destacado" };
-                app.toast(msg, ToastKind::Info);
+                if app.busy(i) {
+                    return;
+                }
+                let star = !app.emails[i].starred;
+                app.set_mark(i, Mark::Flagged, star);
+                app.toast(if star { "Destacado ★" } else { "Ya no está destacado" }, ToastKind::Info);
             }),
             KeyCode::Char('u') => self.with_current(|app, i| {
-                let e = &mut app.emails[i];
-                e.unread = !e.unread;
-                let msg = if e.unread { "Marcado como no leído" } else { "Marcado como leído" };
-                app.toast(msg, ToastKind::Info);
+                if app.busy(i) {
+                    return;
+                }
+                let read = app.emails[i].unread;
+                app.set_mark(i, Mark::Seen, read);
+                app.toast(if read { "Marcado como leído" } else { "Marcado como no leído" }, ToastKind::Info);
             }),
             KeyCode::Char('e') => self.move_current(Folder::Archive, "Archivado"),
             KeyCode::Char('d') | KeyCode::Char('#') => {
@@ -375,8 +400,12 @@ impl App {
     }
 
     fn mark_current_read(&mut self) {
-        if let Some(i) = self.current_index() {
-            self.emails[i].unread = false;
+        // Si se está moviendo, se queda como está (sin avisar: solo se abrió).
+        if let Some(i) = self.current_index()
+            && self.emails[i].unread
+            && !self.changes.is_moving(self.emails[i].id)
+        {
+            self.set_mark(i, Mark::Seen, true);
         }
     }
 
@@ -408,7 +437,7 @@ impl App {
         }
     }
 
-    fn clamp_list(&mut self) {
+    pub(crate) fn clamp_list(&mut self) {
         let len = self.visible().len();
         if self.list_idx >= len {
             self.list_idx = len.saturating_sub(1);
@@ -421,9 +450,11 @@ impl App {
 
     fn move_current(&mut self, folder: Folder, message: &str) {
         self.with_current(|app, i| {
-            app.emails[i].folder = folder;
-            app.clamp_list();
-            app.toast(message, ToastKind::Info);
+            if app.emails[i].folder == folder {
+                app.toast(format!("Ya está en {}", folder.name()), ToastKind::Info);
+            } else if app.move_emails(&[i], folder) > 0 {
+                app.toast(message, ToastKind::Info);
+            }
         });
     }
 
@@ -436,14 +467,15 @@ impl App {
     fn screen(&mut self, accept: bool) {
         self.with_current(|app, i| {
             let name = app.emails[i].from.clone();
+            let to = if accept { Folder::Inbox } else { Folder::Trash };
+            if app.move_emails(&[i], to) == 0 {
+                return;
+            }
             if accept {
-                app.emails[i].folder = Folder::Inbox;
                 app.toast(format!("{name} ahora llega a tu bandeja"), ToastKind::Success);
             } else {
-                app.emails[i].folder = Folder::Trash;
                 app.toast(format!("{name} bloqueado: no volverás a verlo"), ToastKind::Warning);
             }
-            app.clamp_list();
         });
     }
 
@@ -574,14 +606,15 @@ impl App {
             }
             KeyCode::Char('A') => {
                 let n = &self.newsletters[state.selected];
-                let (name, addr, count) = (n.name.clone(), n.addr.clone(), n.count);
-                for e in self.emails.iter_mut().filter(|e| e.from == name || e.addr == addr) {
-                    if e.folder == Folder::Inbox {
-                        e.folder = Folder::Archive;
-                    }
+                let (name, addr) = (n.name.clone(), n.addr.clone());
+                let from_sender: Vec<usize> =
+                    (0..self.emails.len()).filter(|&i| self.emails[i].folder == Folder::Inbox && (self.emails[i].from == name || self.emails[i].addr == addr)).collect();
+                match self.move_emails(&from_sender, Folder::Archive) {
+                    0 if from_sender.is_empty() => self.toast(format!("No hay correos de {name} en la bandeja"), ToastKind::Info),
+                    0 => {}
+                    1 => self.toast(format!("Se archivó 1 correo de {name}"), ToastKind::Info),
+                    count => self.toast(format!("Se archivaron {count} correos de {name}"), ToastKind::Info),
                 }
-                self.clamp_list();
-                self.toast(format!("Se archivaron {count} correos de {name}"), ToastKind::Info);
             }
             _ => {}
         }
@@ -605,6 +638,7 @@ impl App {
                     body: String::new(),
                     field: ComposeField::Body,
                     attachments: vec![],
+                    in_reply_to: e.message_id.clone(),
                 }
             }
             None => ComposeState {
@@ -613,6 +647,7 @@ impl App {
                 body: String::new(),
                 field: ComposeField::To,
                 attachments: vec![],
+                in_reply_to: None,
             },
         };
         self.overlay = Overlay::Compose(state);
@@ -627,14 +662,21 @@ impl App {
                 }
                 return;
             }
-            KeyCode::Char('s') if ctrl => {
-                if state.to.trim().is_empty() {
-                    self.toast("Falta el destinatario", ToastKind::Warning);
+            KeyCode::Char('s') if ctrl => match crate::smtp::recipients(&state.to) {
+                Err(problem) => {
+                    let mut chars = problem.chars();
+                    let problem: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+                    self.toast(problem, ToastKind::Warning);
                     state.field = ComposeField::To;
-                } else {
+                }
+                Ok(_) => {
                     self.pending = Some(PendingSend { draft: state, started: Instant::now() });
                     return;
                 }
+            },
+            // Adjuntar de verdad aún no existe: con una cuenta real no se finge.
+            KeyCode::Char('a') if ctrl && self.worker.is_some() => {
+                self.toast("Adjuntar archivos todavía no está disponible", ToastKind::Warning);
             }
             KeyCode::Char('a') if ctrl => {
                 if state.attachments.is_empty() {
@@ -678,14 +720,17 @@ impl App {
         }
     }
 
-    /// Guarda el correo en "Enviados" (en el prototipo no se envía nada).
+    /// Pone una copia en Enviados y, con una cuenta real, lo envía. Con datos de
+    /// prueba no se envía nada.
     fn deliver(&mut self, draft: ComposeState) {
         let subject = if draft.subject.trim().is_empty() { "(sin asunto)".to_string() } else { draft.subject.clone() };
         let preview: String = draft.body.lines().next().unwrap_or("").chars().take(80).collect();
 
+        let id = self.new_email_id();
         self.emails.insert(
             0,
             Email {
+                id,
                 folder: Folder::Sent,
                 from: draft.to.clone(),
                 addr: draft.to.clone(),
@@ -701,13 +746,18 @@ impl App {
                 newsletter: false,
                 body: vec![Block::Text(draft.body.clone())],
                 partial: None,
+                message_id: None,
             },
         );
         // Al insertar al principio, la selección se desplaza una posición.
         if self.current_view() == SidebarItem::Folder(Folder::Sent) {
             self.list_idx += 1;
         }
-        self.toast(format!("Enviado: {subject}"), ToastKind::Success);
+        if self.worker.is_some() {
+            self.send_draft(id, draft);
+        } else {
+            self.toast(format!("Enviado: {subject}"), ToastKind::Success);
+        }
     }
 }
 

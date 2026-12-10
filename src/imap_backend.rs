@@ -1,31 +1,37 @@
-//! El backend real: lee el correo de un servidor IMAP (hoy, Gmail).
+//! El backend real: el correo de un servidor IMAP (hoy, Gmail).
 //!
-//! Solo lectura. Las carpetas se abren con `EXAMINE` y los mensajes se piden con
-//! `BODY.PEEK`, así que nada de lo que hace esto marca correos como leídos ni
-//! cambia nada en el servidor.
+//! Leer no cambia nada: las carpetas se abren con `EXAMINE` y los mensajes se piden
+//! con `BODY.PEEK`, así que cargar no marca nada como leído. Solo cambian algo en el
+//! servidor las acciones del usuario (`set_mark`, `move_to`), que abren la carpeta
+//! con `SELECT`. Enviar va por SMTP ([`crate::smtp`]).
 
-use async_imap::imap_proto::{BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding, SectionPath};
-use async_imap::types::NameAttribute;
-use async_imap::types::Flag;
+use async_imap::imap_proto::rfc4315::UidSetMember;
+use async_imap::imap_proto::{BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding, Response, ResponseCode, SectionPath, Status};
+use async_imap::types::{Flag, NameAttribute};
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
 use jiff::{Timestamp, ToSpan, ZonedDateTime};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
-use crate::backend::{BackendError, MailBackend, Overview, Page, Result, Text};
+use crate::backend::{BackendError, Mark, MailBackend, Outgoing, Overview, Page, Result, Text};
 use crate::credentials::Credentials;
 use crate::imap::{self, ImapSession};
 use crate::mime;
 use crate::model::{Account, Attachment, Email, Folder};
-use crate::provider;
+use crate::provider::{self, Provider};
 use crate::dates;
+use crate::smtp;
 
 /// De la parte de texto de cada mensaje se descargan como mucho estos bytes.
 /// Los adjuntos no dependen de esto: se leen de BODYSTRUCTURE.
 const TEXT_CAP: u32 = 64 * 1024;
 /// Tope del texto cuando se pide entero, para no bajar decenas de MB por un newsletter enorme.
 const FULL_TEXT_CAP: u32 = 4 * 1024 * 1024;
+/// Si la sesión lleva este tiempo sin usarse, se comprueba (con `NOOP`) antes de
+/// usarla: Gmail cierra las conexiones que pasan un rato sin hacer nada.
+const IDLE_CHECK: Duration = Duration::from_secs(4 * 60);
 
 fn be(e: impl std::fmt::Display) -> BackendError {
     BackendError(e.to_string())
@@ -126,37 +132,82 @@ fn search_date(d: jiff::civil::Date) -> String {
     format!("{}-{}-{}", d.day(), MONTHS[d.month() as usize - 1], d.year())
 }
 
+struct Conn {
+    session: ImapSession,
+    used: Instant,
+}
+
 pub struct ImapBackend {
+    provider: &'static Provider,
     address: String,
-    session: Mutex<ImapSession>,
+    password: String,
+    conn: Mutex<Conn>,
     remotes: Vec<Remote>,
+    /// La carpeta con todos los correos (`\All`; en Gmail, «Todos»), si la hay. No se
+    /// carga, pero en Gmail archivar es moverlo aquí (quitarle la etiqueta de la bandeja).
+    all_mail: Option<String>,
 }
 
 impl ImapBackend {
     pub async fn connect(creds: &Credentials) -> Result<Self> {
         let provider = provider::detect(&creds.address).ok_or_else(|| BackendError(format!("{}: proveedor no soportado", creds.address)))?;
         let mut session = imap::login(provider, &creds.address, &creds.password).await.map_err(be)?;
-        let remotes = discover(&mut session).await?;
-        Ok(Self { address: creds.address.clone(), session: Mutex::new(session), remotes })
+        let (remotes, all_mail) = discover(&mut session).await?;
+        Ok(Self {
+            provider,
+            address: creds.address.clone(),
+            password: creds.password.clone(),
+            conn: Mutex::new(Conn { session, used: Instant::now() }),
+            remotes,
+            all_mail,
+        })
     }
 
     pub fn remotes(&self) -> &[Remote] {
         &self.remotes
     }
 
-    /// Cuántos mensajes hay en una carpeta del servidor.
-    pub async fn message_count(&self, remote: &str) -> Result<u32> {
-        let mut s = self.session.lock().await;
-        Ok(s.status(remote, "(MESSAGES)").await.map_err(be)?.exists)
+    pub fn all_mail(&self) -> Option<&str> {
+        self.all_mail.as_deref()
     }
 
+    /// La sesión, lista para usarse. Si llevaba un rato parada y el servidor la
+    /// cerró, se vuelve a iniciar sesión.
+    async fn session(&self) -> Result<MutexGuard<'_, Conn>> {
+        let mut conn = self.conn.lock().await;
+        if conn.used.elapsed() >= IDLE_CHECK && conn.session.noop().await.is_err() {
+            conn.session = imap::login(self.provider, &self.address, &self.password).await.map_err(be)?;
+        }
+        conn.used = Instant::now();
+        Ok(conn)
+    }
+
+    /// Cuántos mensajes hay en una carpeta del servidor.
+    pub async fn message_count(&self, remote: &str) -> Result<u32> {
+        let mut c = self.session().await?;
+        Ok(c.session.status(remote, "(MESSAGES)").await.map_err(be)?.exists)
+    }
+
+    /// La carpeta del servidor que se carga como `folder`.
     fn remote_of(&self, folder: Folder) -> Option<&str> {
         self.remotes.iter().find(|r| r.folder == Some(folder)).map(|r| r.name.as_str())
     }
+
+    /// Dónde están en el servidor los correos que termail tiene en `folder`. Es como
+    /// `remote_of`, salvo que sin carpeta de archivo los archivados están en «Todos».
+    fn location_of(&self, folder: Folder) -> Result<&str> {
+        let found = match folder {
+            Folder::Archive => self.remote_of(folder).or(self.all_mail.as_deref()),
+            _ => self.remote_of(folder),
+        };
+        found.ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))
+    }
 }
 
-async fn discover(session: &mut ImapSession) -> Result<Vec<Remote>> {
+/// Las carpetas del servidor y, si la hay, la que tiene todos los correos (`\All`).
+async fn discover(session: &mut ImapSession) -> Result<(Vec<Remote>, Option<String>)> {
     let names: Vec<_> = session.list(Some(""), Some("*")).await.map_err(be)?.try_collect().await.map_err(be)?;
+    let all_mail = names.iter().find(|n| n.attributes().iter().any(|a| matches!(a, NameAttribute::All))).map(|n| n.name().to_string());
     let mut remotes: Vec<Remote> = names
         .iter()
         .map(|n| Remote { name: n.name().to_string(), folder: classify(n.name(), n.attributes()) })
@@ -170,7 +221,83 @@ async fn discover(session: &mut ImapSession) -> Result<Vec<Remote>> {
             None => {}
         }
     }
-    Ok(remotes)
+    Ok((remotes, all_mail))
+}
+
+/// Qué hacer para mover correos de una carpeta del servidor a otra.
+#[derive(Debug, PartialEq)]
+enum MovePlan {
+    /// `UID MOVE` normal.
+    Move,
+    /// Ya están ahí: nada que hacer.
+    Nothing,
+    /// No se puede hacer sin riesgo.
+    Refuse(&'static str),
+}
+
+/// En Gmail, sacar un mensaje de «Todos» lo borra de verdad (o lo manda a la
+/// papelera, según la configuración de la cuenta). Desde «Todos» solo se permite
+/// moverlo a la papelera o a spam, que es justo lo que se quiere en esos casos.
+fn move_plan(from: &str, to: &str, to_folder: Folder, all_mail: Option<&str>) -> MovePlan {
+    if from == to {
+        MovePlan::Nothing
+    } else if Some(from) == all_mail && !matches!(to_folder, Folder::Trash | Folder::Spam) {
+        MovePlan::Refuse("un correo archivado solo se puede mover a la papelera o a spam")
+    } else {
+        MovePlan::Move
+    }
+}
+
+/// Las parejas (uid viejo, uid nuevo) de una respuesta `COPYUID` (RFC 4315): los dos
+/// conjuntos van en el mismo orden.
+fn copyuid_pairs(src: &[UidSetMember], dst: &[UidSetMember]) -> Vec<(u32, u32)> {
+    fn expand(set: &[UidSetMember]) -> impl Iterator<Item = u32> + '_ {
+        set.iter().flat_map(|m| match m {
+            UidSetMember::UidRange(r) => r.clone(),
+            UidSetMember::Uid(u) => *u..=*u,
+        })
+    }
+    expand(src).zip(expand(dst)).collect()
+}
+
+/// Un nombre de carpeta entre comillas, como lo espera un comando IMAP.
+fn quoted(name: &str) -> Result<String> {
+    if name.contains(['\r', '\n']) {
+        return Err(BackendError(format!("nombre de carpeta no válido: {name:?}")));
+    }
+    Ok(format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// `UID MOVE`, quedándose con los uid nuevos.
+///
+/// `Session::uid_mv` no sirve: el servidor dice los uid nuevos con `COPYUID`
+/// (RFC 4315), y Gmail lo pone en la respuesta final del comando
+/// (`A1 OK [COPYUID 2 22125 122] (Success)`), que `uid_mv` descarta. Otros
+/// servidores lo mandan antes, en una línea suelta (`* OK [COPYUID …]`): se
+/// aceptan las dos.
+async fn uid_move(session: &mut ImapSession, uids: &str, target: &str) -> Result<Vec<(u32, u32)>> {
+    let tag = session.run_command(format!("UID MOVE {uids} {}", quoted(target)?)).await.map_err(be)?;
+    let mut pairs = Vec::new();
+    loop {
+        let response = session.read_response().await.map_err(be)?.ok_or_else(|| BackendError("la conexión se cortó".into()))?;
+        let (status, outcome, done) = match response.parsed() {
+            Response::Done { tag: t, status, outcome } if *t == tag => (status, outcome, true),
+            Response::Data { status, outcome } => (status, outcome, false),
+            // EXPUNGE, EXISTS…: nada que hacer con ellos.
+            _ => continue,
+        };
+        if *status == Status::Ok
+            && let Some(ResponseCode::CopyUid(_, src, dst)) = &outcome.code
+        {
+            pairs.extend(copyuid_pairs(src, dst));
+        }
+        if done {
+            return match status {
+                Status::Ok => Ok(pairs),
+                _ => Err(BackendError(format!("el servidor no movió el correo: {}", outcome.information.as_deref().unwrap_or("sin motivo")))),
+            };
+        }
+    }
 }
 
 /// Una parte de texto de un mensaje y cómo leerla.
@@ -321,6 +448,7 @@ async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, ski
             let outgoing = matches!(folder, Folder::Sent | Folder::Drafts);
             let (from, addr) = if outgoing { (h.to_name, h.to_addr.clone()) } else { (h.from_name, h.from_addr) };
             Email {
+                id: 0,
                 folder,
                 uid: item.uid,
                 from: if from.is_empty() { "(sin destinatario)".into() } else { from },
@@ -336,6 +464,7 @@ async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, ski
                 newsletter: h.newsletter,
                 body,
                 partial: truncated.get(&item.uid).copied(),
+                message_id: h.message_id,
             }
         })
         .collect();
@@ -370,9 +499,9 @@ impl MailBackend for ImapBackend {
 
     async fn overview(&self) -> Result<Overview> {
         let now = ZonedDateTime::now();
-        let mut session = self.session.lock().await;
-        let total = session.examine("INBOX").await.map_err(be)?.exists;
-        let activity = inbox_activity(&mut session, &now).await?;
+        let mut c = self.session().await?;
+        let total = c.session.examine("INBOX").await.map_err(be)?.exists;
+        let activity = inbox_activity(&mut c.session, &now).await?;
         Ok(Overview { now, activity, total_mails: total, newsletters: None })
     }
 
@@ -383,13 +512,14 @@ impl MailBackend for ImapBackend {
 
     async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page> {
         let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))?;
-        let mut session = self.session.lock().await;
-        fetch_page(&mut session, remote, folder, skip, take, &self.address).await
+        let mut c = self.session().await?;
+        fetch_page(&mut c.session, remote, folder, skip, take, &self.address).await
     }
 
     async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text> {
         let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))?;
-        let mut session = self.session.lock().await;
+        let mut c = self.session().await?;
+        let session = &mut c.session;
         session.examine(remote).await.map_err(be)?;
 
         let structure: Vec<_> = session.uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)").await.map_err(be)?.try_collect().await.map_err(be)?;
@@ -411,8 +541,45 @@ impl MailBackend for ImapBackend {
         Ok(Text { body, preview })
     }
 
+    async fn set_mark(&self, folder: Folder, uids: &[u32], mark: Mark, on: bool) -> Result<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let remote = self.location_of(folder)?;
+        let flag = match mark {
+            Mark::Seen => "\\Seen",
+            Mark::Flagged => "\\Flagged",
+        };
+        let mut c = self.session().await?;
+        c.session.select(remote).await.map_err(be)?;
+        let query = format!("{}FLAGS.SILENT ({flag})", if on { '+' } else { '-' });
+        let _: Vec<_> = c.session.uid_store(compress_uids(uids.to_vec()), query).await.map_err(be)?.try_collect().await.map_err(be)?;
+        Ok(())
+    }
+
+    async fn move_to(&self, from: Folder, uids: &[u32], to: Folder) -> Result<Vec<(u32, u32)>> {
+        let source = self.location_of(from)?;
+        let target = self.location_of(to)?;
+        match move_plan(source, target, to, self.all_mail.as_deref()) {
+            MovePlan::Nothing => return Ok(uids.iter().map(|&u| (u, u)).collect()),
+            MovePlan::Refuse(why) => return Err(BackendError(why.into())),
+            MovePlan::Move => {}
+        }
+        if uids.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut c = self.session().await?;
+        let session = &mut c.session;
+        session.select(source).await.map_err(be)?;
+        uid_move(session, &compress_uids(uids.to_vec()), target).await
+    }
+
+    async fn send(&self, message: &Outgoing) -> Result<()> {
+        smtp::send(self.provider, &self.address, &self.password, message).await.map_err(BackendError)
+    }
+
     async fn close(self) {
-        let _ = self.session.into_inner().logout().await;
+        let _ = self.conn.into_inner().session.logout().await;
     }
 }
 
@@ -531,6 +698,37 @@ mod tests {
     }
 
     #[test]
+    fn moving_out_of_all_mail_is_only_allowed_to_trash_or_spam() {
+        let all = Some("[Gmail]/Todos");
+        // Archivar en Gmail: de la bandeja a «Todos».
+        assert_eq!(move_plan("INBOX", "[Gmail]/Todos", Folder::Archive, all), MovePlan::Move);
+        assert_eq!(move_plan("INBOX", "[Gmail]/Papelera", Folder::Trash, all), MovePlan::Move);
+        // Un archivado a la papelera o a spam, sí; de vuelta a la bandeja, no (lo borraría).
+        assert_eq!(move_plan("[Gmail]/Todos", "[Gmail]/Papelera", Folder::Trash, all), MovePlan::Move);
+        assert_eq!(move_plan("[Gmail]/Todos", "[Gmail]/Spam", Folder::Spam, all), MovePlan::Move);
+        assert!(matches!(move_plan("[Gmail]/Todos", "INBOX", Folder::Inbox, all), MovePlan::Refuse(_)));
+        // Ya está ahí (archivar algo archivado).
+        assert_eq!(move_plan("[Gmail]/Todos", "[Gmail]/Todos", Folder::Archive, all), MovePlan::Nothing);
+        // Sin «Todos» (otros servidores) no hay restricción.
+        assert_eq!(move_plan("Archive", "INBOX", Folder::Inbox, None), MovePlan::Move);
+    }
+
+    #[test]
+    fn folder_names_are_quoted() {
+        assert_eq!(quoted("[Gmail]/All Mail").unwrap(), "\"[Gmail]/All Mail\"");
+        assert_eq!(quoted(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
+        assert!(quoted("a\r\nb").is_err());
+    }
+
+    #[test]
+    fn copyuid_pairs_follow_the_order_of_both_sets() {
+        use UidSetMember::*;
+        // `COPYUID 38505 304,319:320 3956:3958`
+        assert_eq!(copyuid_pairs(&[Uid(304), UidRange(319..=320)], &[UidRange(3956..=3958)]), vec![(304, 3956), (319, 3957), (320, 3958)]);
+        assert_eq!(copyuid_pairs(&[], &[]), vec![]);
+    }
+
+    #[test]
     fn uid_sets_are_compressed() {
         assert_eq!(compress_uids(vec![]), "");
         assert_eq!(compress_uids(vec![5]), "5");
@@ -620,6 +818,150 @@ mod tests {
             assert_eq!(dup, 0, "hay correos repetidos entre trozos");
             assert_eq!(count(&|x| x.subject == "(mensaje ilegible)"), 0, "hay mensajes que mail-parser no pudo leer");
         }
+    }
+
+    // ── Pruebas de escritura con la cuenta real ─────────────────────────
+    //
+    // Solo tocan correos que crean ellas mismas (con «termail: prueba» en el asunto)
+    // y los borran al terminar. Nunca tocan el correo del usuario.
+
+    fn real_backend() -> (tokio::runtime::Runtime, ImapBackend) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let creds = crate::credentials::load_real_default().unwrap().expect("inicia sesión con `termail login` antes");
+        let backend = rt.block_on(ImapBackend::connect(&creds)).expect("conexión");
+        (rt, backend)
+    }
+
+    fn test_message_id() -> String {
+        format!("termail-prueba-{}@termail.invalid", Timestamp::now().as_nanosecond())
+    }
+
+    /// El uid del mensaje con ese Message-ID en una carpeta (espera un poco a que aparezca).
+    async fn find(backend: &ImapBackend, remote: &str, message_id: &str, present: bool) -> Option<u32> {
+        let started = Instant::now();
+        loop {
+            let found = {
+                let mut c = backend.session().await.unwrap();
+                c.session.examine(remote).await.unwrap();
+                c.session.uid_search(format!("HEADER Message-ID \"<{message_id}>\"")).await.unwrap().into_iter().next()
+            };
+            if found.is_some() == present || started.elapsed() > Duration::from_secs(20) {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    async fn flags(backend: &ImapBackend, remote: &str, uid: u32) -> (bool, bool) {
+        let mut c = backend.session().await.unwrap();
+        c.session.examine(remote).await.unwrap();
+        let f: Vec<_> = c.session.uid_fetch(uid.to_string(), "(UID FLAGS)").await.unwrap().try_collect().await.unwrap();
+        let flags: Vec<_> = f[0].flags().collect();
+        (flags.contains(&Flag::Seen), flags.contains(&Flag::Flagged))
+    }
+
+    /// Borra para siempre un mensaje de la papelera.
+    async fn purge(backend: &ImapBackend, uid: u32) {
+        let trash = backend.location_of(Folder::Trash).unwrap().to_string();
+        let mut c = backend.session().await.unwrap();
+        c.session.select(&trash).await.unwrap();
+        let _: Vec<_> = c.session.uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)").await.unwrap().try_collect().await.unwrap();
+        let _: Vec<_> = c.session.uid_expunge(uid.to_string()).await.unwrap().try_collect().await.unwrap();
+    }
+
+    /// Crea un mensaje de prueba en la bandeja, le pone y quita marcas, lo archiva y
+    /// lo manda a la papelera, comprobando cada paso en el servidor. Al final lo borra.
+    /// `cargo test real_account_changes -- --ignored --nocapture`
+    #[test]
+    #[ignore = "usa la cuenta real: crea y borra un correo de prueba"]
+    fn real_account_changes_roundtrip() {
+        let (rt, backend) = real_backend();
+        rt.block_on(async {
+            let id = test_message_id();
+            let raw = format!(
+                "From: {a}\r\nTo: {a}\r\nSubject: termail: prueba de sincronización (se borra sola)\r\nMessage-ID: <{id}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nCorreo de prueba de termail.\r\n",
+                a = backend.address
+            );
+            {
+                let mut c = backend.session().await.unwrap();
+                c.session.append("INBOX", None, None, raw.as_bytes()).await.expect("APPEND");
+            }
+            let uid = find(&backend, "INBOX", &id, true).await.expect("el mensaje de prueba está en la bandeja");
+            println!("creado en la bandeja: uid {uid}");
+
+            backend.set_mark(Folder::Inbox, &[uid], Mark::Flagged, true).await.unwrap();
+            backend.set_mark(Folder::Inbox, &[uid], Mark::Seen, true).await.unwrap();
+            assert_eq!(flags(&backend, "INBOX", uid).await, (true, true), "leído y destacado");
+            backend.set_mark(Folder::Inbox, &[uid], Mark::Seen, false).await.unwrap();
+            backend.set_mark(Folder::Inbox, &[uid], Mark::Flagged, false).await.unwrap();
+            assert_eq!(flags(&backend, "INBOX", uid).await, (false, false), "sin marcas otra vez");
+            println!("marcas: ok");
+
+            let archived = backend.move_to(Folder::Inbox, &[uid], Folder::Archive).await.expect("archivar");
+            println!("archivado: {archived:?}");
+            assert_eq!(archived.len(), 1, "el servidor no dijo el uid nuevo (COPYUID)");
+            let archive = backend.location_of(Folder::Archive).unwrap().to_string();
+            assert_eq!(find(&backend, "INBOX", &id, false).await, None, "ya no está en la bandeja");
+            assert_eq!(find(&backend, &archive, &id, true).await, Some(archived[0].1), "está en {archive} con el uid que dijo el servidor");
+
+            // Un archivado solo puede ir a la papelera o a spam.
+            assert!(backend.move_to(Folder::Archive, &[archived[0].1], Folder::Inbox).await.is_err());
+
+            let trashed = backend.move_to(Folder::Archive, &[archived[0].1], Folder::Trash).await.expect("a la papelera");
+            println!("en la papelera: {trashed:?}");
+            assert_eq!(trashed.len(), 1);
+            let trash = backend.location_of(Folder::Trash).unwrap().to_string();
+            assert_eq!(find(&backend, &trash, &id, true).await, Some(trashed[0].1));
+
+            purge(&backend, trashed[0].1).await;
+            assert_eq!(find(&backend, &trash, &id, false).await, None, "borrado del todo");
+            println!("borrado: ok");
+        });
+        rt.block_on(backend.close());
+    }
+
+    /// Se envía un correo a sí misma por SMTP, comprueba que llega y lo borra.
+    /// `cargo test real_account_sends -- --ignored --nocapture`
+    #[test]
+    #[ignore = "usa la cuenta real: se envía un correo a sí misma y lo borra"]
+    fn real_account_sends_to_itself() {
+        let (rt, backend) = real_backend();
+        rt.block_on(async {
+            let started = Instant::now();
+            // Gmail busca por palabras enteras: se busca por una palabra única en ASCII.
+            let token = format!("tm{}", Timestamp::now().as_millisecond());
+            let message = Outgoing {
+                to: backend.address.clone(),
+                subject: format!("termail: prueba de envío {token} (se borra sola)"),
+                body: "Correo de prueba de termail: ñandú, acentos y emoji 📬.".into(),
+                in_reply_to: None,
+            };
+            backend.send(&message).await.expect("envío por SMTP");
+            println!("enviado en {:.1?}", started.elapsed());
+
+            // No se sabe su Message-ID (lo pone lettre): se busca por el asunto.
+            let query = format!("SUBJECT \"{token}\"");
+            let uid = {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let found = {
+                        let mut c = backend.session().await.unwrap();
+                        c.session.examine("INBOX").await.unwrap();
+                        c.session.uid_search(&query).await.unwrap().into_iter().max()
+                    };
+                    if let Some(uid) = found {
+                        break uid;
+                    }
+                    assert!(Instant::now() < deadline, "el correo no llegó a la bandeja");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            };
+            println!("llegó a la bandeja a los {:.1?}", started.elapsed());
+            let trashed = backend.move_to(Folder::Inbox, &[uid], Folder::Trash).await.expect("a la papelera");
+            purge(&backend, trashed[0].1).await;
+            println!("borrado: ok");
+        });
+        rt.block_on(backend.close());
     }
 
     #[test]

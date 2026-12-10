@@ -17,6 +17,8 @@ pub struct Headers {
     pub newsletter: bool,
     /// Fecha de la cabecera `Date` (segundos desde 1970), por si el servidor no da la suya.
     pub sent_at: Option<i64>,
+    /// La cabecera `Message-ID`, sin `<>`.
+    pub message_id: Option<String>,
 }
 
 impl Headers {
@@ -29,6 +31,7 @@ impl Headers {
             subject: "(mensaje ilegible)".into(),
             newsletter: false,
             sent_at: None,
+            message_id: None,
         }
     }
 
@@ -49,6 +52,7 @@ impl Headers {
             subject: msg.subject().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("(sin asunto)").to_string(),
             newsletter: msg.header_raw(HeaderName::ListUnsubscribe).is_some() || msg.header_raw(HeaderName::ListId).is_some(),
             sent_at: msg.date().map(|d| d.to_timestamp()),
+            message_id: msg.message_id().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string),
         }
     }
 }
@@ -182,7 +186,7 @@ mod tests {
 
     #[test]
     fn plain_message() {
-        let raw = "From: Lucía Fernández <lucia@estudionorte.pe>\r\nTo: yo@gmail.com\r\nSubject: Revisión del diseño\r\nDate: Mon, 7 Dec 2026 10:42:00 -0500\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n¡Hola!\r\n\r\nTe paso los cambios.\r\n\r\n> Sobre la landing\r\n> ¿lo vemos el jueves?\r\n";
+        let raw = "From: Lucía Fernández <lucia@estudionorte.pe>\r\nTo: yo@gmail.com\r\nSubject: Revisión del diseño\r\nDate: Mon, 7 Dec 2026 10:42:00 -0500\r\nMessage-ID: <CAF3x9@mail.gmail.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n¡Hola!\r\n\r\nTe paso los cambios.\r\n\r\n> Sobre la landing\r\n> ¿lo vemos el jueves?\r\n";
         let p = parse(raw.as_bytes());
         assert_eq!(p.head.from_name, "Lucía Fernández");
         assert_eq!(p.head.from_addr, "lucia@estudionorte.pe");
@@ -194,6 +198,7 @@ mod tests {
         assert!(matches!(&p.body[2], Block::Quote(q) if q == "Sobre la landing\n¿lo vemos el jueves?"));
         assert_eq!(p.preview, "¡Hola! Te paso los cambios.");
         assert_eq!(p.head.sent_at, Some(1_796_658_120)); // 2026-12-07 15:42:00 UTC (10:42 en UTC-5)
+        assert_eq!(p.head.message_id.as_deref(), Some("CAF3x9@mail.gmail.com"));
     }
 
     #[test]

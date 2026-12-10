@@ -7,7 +7,7 @@ use jiff::civil::date;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 
-use crate::backend::{BackendError, MailBackend, Overview, Page, Result, Text};
+use crate::backend::{BackendError, MailBackend, Mark, Outgoing, Overview, Page, Result, Text};
 use crate::model::*;
 use crate::theme;
 
@@ -43,6 +43,7 @@ fn mail(
     body: Vec<Block>,
 ) -> Email {
     Email {
+        id: 0,
         folder,
         uid: 0,
         from,
@@ -58,6 +59,7 @@ fn mail(
         newsletter: false,
         body,
         partial: None,
+        message_id: None,
     }
 }
 
@@ -433,7 +435,26 @@ pub fn newsletters() -> Vec<Newsletter> {
 
 
 /// Datos de prueba servidos como si fueran un backend real.
+///
+/// Los cambios (marcas, mover, enviar) no se guardan en ningún sitio, pero contestan
+/// como lo haría un servidor, para probar el camino entero. Para probar los fallos:
+/// los uid desde [`MockBackend::MISSING_UID`] no existen, y a [`MockBackend::BOUNCES`]
+/// no se puede enviar.
 pub struct MockBackend;
+
+impl MockBackend {
+    pub const MISSING_UID: u32 = 90_000;
+    pub const BOUNCES: &str = "rebota@ejemplo.com";
+    /// Al mover, el uid nuevo es el viejo más esto.
+    pub const MOVED_UID_OFFSET: u32 = 1_000;
+
+    fn check(uids: &[u32]) -> Result<()> {
+        match uids.iter().find(|&&u| u >= Self::MISSING_UID) {
+            Some(u) => Err(BackendError(format!("el mensaje {u} ya no existe en el servidor"))),
+            None => Ok(()),
+        }
+    }
+}
 
 impl MailBackend for MockBackend {
     async fn account(&self) -> Result<Account> {
@@ -459,6 +480,22 @@ impl MailBackend for MockBackend {
 
     async fn full_text(&self, _folder: Folder, _uid: u32) -> Result<Text> {
         Err(BackendError("los datos de prueba no tienen texto completo".into()))
+    }
+
+    async fn set_mark(&self, _folder: Folder, uids: &[u32], _mark: Mark, _on: bool) -> Result<()> {
+        Self::check(uids)
+    }
+
+    async fn move_to(&self, _from: Folder, uids: &[u32], _to: Folder) -> Result<Vec<(u32, u32)>> {
+        Self::check(uids)?;
+        Ok(uids.iter().map(|&u| (u, u + Self::MOVED_UID_OFFSET)).collect())
+    }
+
+    async fn send(&self, message: &Outgoing) -> Result<()> {
+        if message.to.contains(Self::BOUNCES) {
+            return Err(BackendError(format!("{}: la dirección no existe", Self::BOUNCES)));
+        }
+        Ok(())
     }
 
     async fn close(self) {}

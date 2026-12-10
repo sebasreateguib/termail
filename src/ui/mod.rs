@@ -163,6 +163,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
             Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
             Span::styled(format!("{} ", app.sync.status), Style::new().fg(SUBTEXT)),
         ]),
+        Phase::Done if app.changes.in_flight() > 0 => right.extend([
+            Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
+            Span::styled("guardando en el servidor… ", Style::new().fg(SUBTEXT)),
+        ]),
         Phase::Done => right.extend([
             Span::styled("⟳ ", Style::new().fg(GREEN)),
             Span::styled(format!("sincronizado {} ", sync::ago(app.sync.synced_at)), Style::new().fg(MUTED)),

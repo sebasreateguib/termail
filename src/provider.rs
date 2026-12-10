@@ -5,6 +5,9 @@ pub struct Provider {
     pub name: &'static str,
     pub imap_host: &'static str,
     pub imap_port: u16,
+    /// Servidor de envío. El puerto es de TLS directo (465), no STARTTLS.
+    pub smtp_host: &'static str,
+    pub smtp_port: u16,
     /// Cómo conseguir la contraseña de aplicación, para mostrarlo al iniciar sesión.
     pub password_help: &'static str,
 }
@@ -13,6 +16,8 @@ pub const GMAIL: Provider = Provider {
     name: "Gmail",
     imap_host: "imap.gmail.com",
     imap_port: 993,
+    smtp_host: "smtp.gmail.com",
+    smtp_port: 465,
     password_help: "Gmail no acepta tu contraseña normal. Necesitas una contraseña de aplicación:\n\
                     \x20 1. Activa la verificación en dos pasos en tu cuenta de Google.\n\
                     \x20 2. Créala en https://myaccount.google.com/apppasswords\n\

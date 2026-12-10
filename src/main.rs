@@ -1,4 +1,5 @@
 mod app;
+mod changes;
 mod backend;
 mod credentials;
 mod dates;
@@ -11,6 +12,7 @@ mod mock;
 mod mime;
 mod model;
 mod provider;
+mod smtp;
 mod sync;
 mod snapshot;
 mod theme;

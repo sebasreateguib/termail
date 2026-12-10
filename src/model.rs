@@ -140,6 +140,9 @@ pub enum Block {
 
 #[derive(Clone, Debug)]
 pub struct Email {
+    /// Identificador local, único mientras la aplicación está abierta. Lo pone la
+    /// interfaz (los backends dejan 0): no cambia aunque el correo cambie de carpeta.
+    pub id: u64,
     pub folder: Folder,
     /// Identificador del mensaje en su carpeta del servidor (0 en los datos de prueba).
     pub uid: u32,
@@ -160,6 +163,8 @@ pub struct Email {
     pub body: Vec<Block>,
     /// Si `body` es solo el principio del texto: cuánto pesa el texto entero.
     pub partial: Option<u32>,
+    /// La cabecera `Message-ID` (sin `<>`), para que una respuesta quede en el mismo hilo.
+    pub message_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
