@@ -5,6 +5,7 @@
 //! le importa.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use jiff::ZonedDateTime;
 
@@ -32,8 +33,8 @@ pub enum Mark {
     Flagged,
 }
 
-/// Un correo para enviar.
-#[derive(Clone, Debug)]
+/// Un correo para enviar o guardar como borrador.
+#[derive(Clone, Debug, Default)]
 pub struct Outgoing {
     /// Una o varias direcciones separadas por comas.
     pub to: String,
@@ -41,6 +42,31 @@ pub struct Outgoing {
     pub body: String,
     /// El `Message-ID` (sin `<>`) del correo al que responde, si es una respuesta.
     pub in_reply_to: Option<String>,
+    pub attachments: Vec<Attached>,
+    /// El uid en Borradores del borrador que este correo sustituye. Se borra del
+    /// servidor cuando el correo se envía o se guarda de nuevo.
+    pub replaces_draft: Option<u32>,
+}
+
+/// Un adjunto de un correo que se va a enviar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attached {
+    pub name: String,
+    /// Para mostrarlo: "1.2 MB".
+    pub size: String,
+    /// Lo que pesa, si se sabe (los archivos; de las partes del servidor, no).
+    pub bytes: u64,
+    pub source: Source,
+}
+
+/// De dónde salen los bytes de un adjunto. Se leen al enviar, no al adjuntar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// Un archivo del equipo (ruta absoluta).
+    File(PathBuf),
+    /// Una parte de un mensaje del servidor: los adjuntos del correo que se reenvía,
+    /// o los de un borrador guardado.
+    Part { folder: Folder, uid: u32, part: Vec<u32> },
 }
 
 /// Lo que ofrece una fuente de correo.
@@ -48,8 +74,8 @@ pub struct Outgoing {
 /// Está pensado para cargar poco a poco: la interfaz pide primero lo más reciente
 /// y el resto después, sin esperar a tenerlo todo.
 ///
-/// Leer nunca cambia nada en el servidor. Solo cambian algo `set_mark`, `move_to` y
-/// `send`, y solo porque el usuario lo pidió.
+/// Leer nunca cambia nada en el servidor. Solo cambian algo `set_mark`, `move_to`,
+/// `send`, `save_draft` y `delete_draft`, y solo porque el usuario lo pidió.
 pub trait MailBackend {
     async fn account(&self) -> Result<Account>;
     /// Cifras para la pantalla de inicio y el resumen.
@@ -67,7 +93,13 @@ pub trait MailBackend {
     /// Mueve unos mensajes a otra carpeta. Devuelve los pares (uid viejo, uid nuevo)
     /// que diga el servidor; puede que no diga todos, o ninguno.
     async fn move_to(&self, from: Folder, uids: &[u32], to: Folder) -> Result<Vec<(u32, u32)>>;
+    /// Envía el correo y, si sustituía a un borrador, lo borra.
     async fn send(&self, message: &Outgoing) -> Result<()>;
+    /// Guarda el correo en Borradores (y borra el borrador al que sustituye).
+    /// Devuelve su uid, o 0 si el servidor no lo dice.
+    async fn save_draft(&self, message: &Outgoing) -> Result<u32>;
+    /// Borra para siempre un borrador.
+    async fn delete_draft(&self, uid: u32) -> Result<()>;
     /// Cierra la sesión.
     async fn close(self);
 }
@@ -208,6 +240,7 @@ mod tests {
             body: vec![],
             partial: None,
             message_id: None,
+            in_reply_to: None,
         }
     }
 

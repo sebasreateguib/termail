@@ -12,6 +12,8 @@ pub struct Headers {
     pub from_addr: String,
     pub to_name: String,
     pub to_addr: String,
+    /// Todas las direcciones de `To`, separadas por comas.
+    pub to_all: String,
     pub subject: String,
     /// Trae la cabecera `List-Unsubscribe` o `List-Id`: es de una lista de correo.
     pub newsletter: bool,
@@ -19,6 +21,8 @@ pub struct Headers {
     pub sent_at: Option<i64>,
     /// La cabecera `Message-ID`, sin `<>`.
     pub message_id: Option<String>,
+    /// La cabecera `In-Reply-To`, sin `<>`.
+    pub in_reply_to: Option<String>,
 }
 
 impl Headers {
@@ -28,10 +32,12 @@ impl Headers {
             from_addr: String::new(),
             to_name: String::new(),
             to_addr: String::new(),
+            to_all: String::new(),
             subject: "(mensaje ilegible)".into(),
             newsletter: false,
             sent_at: None,
             message_id: None,
+            in_reply_to: None,
         }
     }
 
@@ -44,15 +50,18 @@ impl Headers {
         };
         let (from_name, from_addr) = who(msg.from());
         let (to_name, to_addr) = who(msg.to());
+        let to_all = msg.to().map(|a| a.iter().filter_map(|a| a.address()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
         Self {
             from_name: if from_name.is_empty() { "(desconocido)".into() } else { from_name },
             from_addr,
             to_name,
             to_addr,
+            to_all,
             subject: msg.subject().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("(sin asunto)").to_string(),
             newsletter: msg.header_raw(HeaderName::ListUnsubscribe).is_some() || msg.header_raw(HeaderName::ListId).is_some(),
             sent_at: msg.date().map(|d| d.to_timestamp()),
             message_id: msg.message_id().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string),
+            in_reply_to: msg.in_reply_to().as_text().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string),
         }
     }
 }
@@ -76,6 +85,17 @@ pub fn decode_text_part(bytes: &[u8], html: bool, charset: Option<&str>, encodin
     .into_bytes();
     raw.extend_from_slice(bytes);
     MessageParser::default().parse(&raw).and_then(|m| m.body_text(0).map(|t| t.into_owned())).unwrap_or_default()
+}
+
+/// Los bytes de un adjunto tal como los manda el servidor, sin su codificación de
+/// transferencia (base64, quoted-printable). `None` si no se pueden decodificar.
+pub fn decode_part(bytes: &[u8], encoding: &str) -> Option<Vec<u8>> {
+    use mail_parser::decoders::{base64::base64_decode, quoted_printable::quoted_printable_decode};
+    match encoding {
+        "base64" => base64_decode(bytes),
+        "quoted-printable" => quoted_printable_decode(bytes),
+        _ => Some(bytes.to_vec()),
+    }
 }
 
 /// Del texto de un mensaje a los bloques que dibuja el lector y la vista previa de la lista.
@@ -172,7 +192,7 @@ mod tests {
                 // Sin disposición: es adjunto solo si tiene nombre de archivo.
                 None => p.attachment_name().is_some(),
             })
-            .map(|p| Attachment { name: p.attachment_name().unwrap_or("adjunto").to_string(), size: human_size(p.len()) })
+            .map(|p| Attachment { name: p.attachment_name().unwrap_or("adjunto").to_string(), size: human_size(p.len()), part: vec![] })
             .collect();
         Parsed { head: Headers::of(&msg), preview, body, attachments }
     }
@@ -304,5 +324,21 @@ mod tests {
         assert_eq!(human_size(900), "900 B");
         assert_eq!(human_size(2048), "2 KB");
         assert_eq!(human_size(2_516_582), "2.4 MB");
+    }
+
+    #[test]
+    fn all_recipients_and_the_replied_message_are_read() {
+        let raw = "From: yo@gmail.com\r\nTo: Ana <ana@x.com>, luis@y.pe\r\nSubject: Re: Plan\r\nIn-Reply-To: <CAF3x9@mail.gmail.com>\r\n\r\nVale.\r\n";
+        let h = parse_headers(raw.as_bytes());
+        assert_eq!(h.to_addr, "ana@x.com");
+        assert_eq!(h.to_all, "ana@x.com, luis@y.pe");
+        assert_eq!(h.in_reply_to.as_deref(), Some("CAF3x9@mail.gmail.com"));
+    }
+
+    #[test]
+    fn attachment_bytes_lose_their_transfer_encoding() {
+        assert_eq!(decode_part(b"aG9sYSDDsQ==\r\n", "base64").unwrap(), "hola ñ".as_bytes());
+        assert_eq!(decode_part(b"hola =C3=B1", "quoted-printable").unwrap(), "hola ñ".as_bytes());
+        assert_eq!(decode_part(b"tal cual", "7bit").unwrap(), b"tal cual");
     }
 }

@@ -34,6 +34,10 @@ pub enum Change {
     Mark { folder: Folder, uids: Vec<u32>, mark: Mark, on: bool },
     Move { from: Folder, uids: Vec<u32>, to: Folder },
     Send(Outgoing),
+    /// Guarda un borrador. La respuesta trae un par (uid del borrador sustituido o 0,
+    /// uid del nuevo o 0 si el servidor no lo dijo).
+    SaveDraft(Outgoing),
+    DeleteDraft { uid: u32 },
 }
 
 #[derive(Debug)]
@@ -170,7 +174,21 @@ impl Channel {
                         }
                         moved
                     }
-                    Change::Send(message) => backend.send(&message).await.map(|()| vec![]),
+                    Change::Send(message) => {
+                        let sent = backend.send(&message).await;
+                        if sent.is_ok() && message.replaces_draft.is_some() {
+                            *self.removed.entry(Folder::Drafts).or_default() += 1;
+                        }
+                        sent.map(|()| vec![])
+                    }
+                    Change::SaveDraft(message) => backend.save_draft(&message).await.map(|uid| vec![(message.replaces_draft.unwrap_or(0), uid)]),
+                    Change::DeleteDraft { uid } => {
+                        let deleted = backend.delete_draft(uid).await;
+                        if deleted.is_ok() {
+                            *self.removed.entry(Folder::Drafts).or_default() += 1;
+                        }
+                        deleted.map(|()| vec![])
+                    }
                 };
                 self.send(Event::Changed { id, result: result.map_err(|e| e.to_string()) });
             }

@@ -110,6 +110,9 @@ impl Group {
 pub struct Attachment {
     pub name: String,
     pub size: String,
+    /// Su número en la estructura MIME del mensaje (`[2]`, `[1, 3]`…), para poder
+    /// descargarlo al reenviar. Vacío si no se sabe (datos de prueba, copias locales).
+    pub part: Vec<u32>,
 }
 
 /// Imágenes de prueba. Se dibujan por código (no son archivos reales) para
@@ -165,6 +168,9 @@ pub struct Email {
     pub partial: Option<u32>,
     /// La cabecera `Message-ID` (sin `<>`), para que una respuesta quede en el mismo hilo.
     pub message_id: Option<String>,
+    /// La cabecera `In-Reply-To` (sin `<>`): al seguir un borrador de respuesta, la
+    /// respuesta sigue en su hilo.
+    pub in_reply_to: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

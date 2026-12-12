@@ -1,5 +1,6 @@
 mod app;
 mod changes;
+mod compose;
 mod backend;
 mod credentials;
 mod dates;

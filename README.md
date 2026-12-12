@@ -54,6 +54,7 @@ Para iniciar sesión se usa una **contraseña de aplicación**, que se guarda en
 | `ratatui` + `crossterm` | Dibujar la interfaz en la terminal y leer el teclado |
 | `keyring` | Guardar la contraseña de aplicación en el llavero del sistema, no en un archivo de texto |
 | `jiff` | Fechas y zonas horarias: "hoy, 10:42", "ayer", agrupar por día |
+| `mime_guess` | Deducir el tipo de un adjunto por su extensión |
 
 ### Previstas para las funcionalidades
 
@@ -64,7 +65,6 @@ Se añadirán cuando se implemente cada funcionalidad:
 | `rusqlite` (con FTS5) | Caché local de los correos y búsqueda de texto completo |
 | `ratatui-image` | Mostrar imágenes dentro de la interfaz |
 | `image` | Decodificar imágenes, incluidos los fotogramas de los GIF animados |
-| `mime_guess` | Deducir el tipo de un adjunto por su extensión |
 
 ---
 
@@ -130,7 +130,7 @@ enum Auth {
 
 - [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Con Gmail. La interfaz sale en cuanto llegan los 50 correos más recientes de la bandeja; el resto (hasta 200 en la bandeja y 30 por carpeta) se descarga en segundo plano, y el texto completo de un correo largo se pide al abrirlo.)*
 - [x] **Acciones sincronizadas:** leído/no leído, destacar, archivar y papelera se guardan en Gmail.
-- [ ] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos. *(Ya se envía y se responde en el mismo hilo, por SMTP; faltan reenviar, los adjuntos y guardar borradores.)*
+- [x] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos, y borradores guardados en el servidor.
 - [ ] **Fase 2, búsqueda:** caché en SQLite, sincronización y búsqueda instantánea.
 - [ ] **Fase 3, ordenar la bandeja:** baja de newsletters en bloque, filtro de remitentes nuevos, deshacer envío.
 - [ ] **Fase 4, visor:** imágenes, GIFs animados y visor de HTML.
@@ -152,6 +152,22 @@ cargo run -- folders              # las carpetas del servidor y cuál es cuál e
 
 Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «guardando en el servidor…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría. Darse de baja de newsletters sigue siendo solo local.
 
+### Redactar
+
+| Tecla | Qué hace |
+|---|---|
+| `c` / `r` / `f` | Redactar, responder (en el mismo hilo) y reenviar |
+| `enter` en Borradores | Seguir escribiendo un borrador |
+| `ctrl+a` | Adjuntar un archivo: escribe la ruta o arrástralo a la terminal (`tab` completa, como en la shell) |
+| `ctrl+x` | Quitar el último adjunto |
+| `ctrl+s` | Enviar (con 5 segundos para deshacer con `z`) |
+| `esc` | Cerrar y guardar en Borradores (solo si cambiaste algo) |
+| `ctrl+d` | Descartar (si era un borrador, se borra también de Gmail) |
+
+- **Reenviar** pone el mensaje original debajo de lo que escribes y lleva sus adjuntos: se descargan de Gmail al enviar, no antes.
+- **Borradores:** se guardan en la carpeta Borradores de Gmail, así que también los ves en la web y en el móvil. Guardar otra vez un borrador lo sustituye; enviarlo lo quita de Borradores. Si cierras con `ctrl+c` mientras escribes, lo escrito se guarda como borrador, y si sales durante los segundos para deshacer, el correo se envía igual.
+- **Adjuntos:** hasta 25 MB por correo, el límite de Gmail. Los archivos se leen al enviar: si borras uno antes, el envío falla y el borrador vuelve a abrirse.
+
 ## Desarrollo
 
 ```sh
@@ -161,6 +177,6 @@ cargo test                    # pruebas
 cargo test -- --ignored       # además, las que usan red y el llavero
 ```
 
-Entre las ignoradas, `real_account_changes_roundtrip` y `real_account_sends_to_itself` escriben en tu cuenta de verdad: crean un correo de prueba (o se envían uno), comprueban marcas, archivar, papelera y envío contra Gmail, y lo borran al terminar.
+Entre las ignoradas, `real_account_changes_roundtrip`, `real_account_sends_to_itself` y `real_account_drafts_roundtrip` escriben en tu cuenta de verdad: crean un correo o un borrador de prueba (o se envían uno), comprueban marcas, archivar, papelera, envío y borradores con adjuntos contra Gmail, y lo borran al terminar.
 
 Requiere Rust 1.85 o superior (edición 2024).

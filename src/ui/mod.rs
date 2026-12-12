@@ -191,12 +191,15 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
 
     let mut keys: Vec<(&str, &str)> = match &app.overlay {
         Overlay::Search(_) => vec![("↑↓", "mover"), ("enter", "abrir"), ("ctrl+u", "borrar"), ("esc", "cerrar")],
-        Overlay::Compose(_) => vec![
-            ("tab", "siguiente campo"),
-            ("ctrl+s", "enviar"),
-            ("ctrl+a", "adjuntar"),
-            ("esc", "guardar y cerrar"),
-        ],
+        Overlay::Compose(s) if s.picking.is_some() => vec![("tab", "completar"), ("enter", "adjuntar"), ("ctrl+u", "borrar"), ("esc", "cancelar")],
+        Overlay::Compose(s) => {
+            // Si no caben, se pierden los últimos: lo menos necesario va al final.
+            let mut k = vec![("tab", "campo"), ("ctrl+s", "enviar"), ("ctrl+a", "adjuntar"), ("esc", "guardar borrador"), ("ctrl+d", "descartar")];
+            if !s.attachments.is_empty() {
+                k.push(("ctrl+x", "quitar adjunto"));
+            }
+            k
+        }
         Overlay::Newsletters(_) => vec![
             ("j/k", "mover"),
             ("espacio", "marcar"),
@@ -214,7 +217,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ("U", "newsletters"),
             ],
             Focus::List => {
-                let mut k = vec![("j/k", "mover"), ("enter", "leer")];
+                let in_drafts = app.current().is_some_and(|e| e.folder == Folder::Drafts);
+                let mut k = vec![("j/k", "mover"), ("enter", if in_drafts { "seguir escribiendo" } else { "leer" })];
                 if in_screener {
                     k.extend([("a", "aceptar"), ("b", "bloquear")]);
                 } else {
@@ -228,7 +232,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 if in_screener {
                     k.extend([("a", "aceptar"), ("b", "bloquear")]);
                 } else {
-                    k.extend([("r", "responder"), ("e", "archivar"), ("s", "destacar")]);
+                    k.extend([("r", "responder"), ("f", "reenviar"), ("e", "archivar"), ("s", "destacar")]);
                 }
                 k.extend([("/", "buscar"), ("esc", "volver")]);
                 k

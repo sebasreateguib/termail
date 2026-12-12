@@ -63,6 +63,12 @@ pub fn long(at: Timestamp, now: &ZonedDateTime) -> String {
     }
 }
 
+/// Fecha absoluta, para el encabezado de un correo reenviado: "jueves 10 dic 2026, 10:42".
+pub fn full(at: Timestamp, now: &ZonedDateTime) -> String {
+    let t = local(at, now);
+    format!("{} {} {} {}, {:02}:{:02}", weekday_name(t.date(), &WEEKDAYS), t.day(), month_name(t.date()), t.year(), t.hour(), t.minute())
+}
+
 /// El día de hoy, para el título del resumen: "lunes 7 dic".
 pub fn today(now: &ZonedDateTime) -> String {
     format!("{} {} {}", weekday_name(now.date(), &WEEKDAYS), now.day(), month_name(now.date()))

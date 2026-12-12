@@ -1,4 +1,5 @@
-//! Los cambios del usuario (leído, destacado, mover, enviar) y su viaje al servidor.
+//! Los cambios del usuario (leído, destacado, mover, enviar, borradores) y su viaje
+//! al servidor.
 //!
 //! Cada cambio se ve al instante y se manda al worker. Si el servidor lo rechaza, o
 //! se pierde la conexión antes de que conteste, se deshace y se avisa: la interfaz
@@ -10,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::app::{App, ComposeState, ToastKind};
+use crate::compose::draft_email;
 use crate::backend::{Mark, Outgoing};
 use crate::model::{Email, Folder};
 use crate::worker::{Change, Request};
@@ -49,8 +51,13 @@ impl Changes {
 enum Undo {
     Mark { ids: Vec<u64>, mark: Mark, on: bool },
     Move { to: Folder, emails: Vec<Moved> },
-    /// `id` es la copia local en Enviados.
-    Send { id: u64, draft: ComposeState },
+    /// `id` es la copia local en Enviados; `draft_copy`, el borrador que se envió
+    /// (salió de Borradores y vuelve si el envío falla).
+    Send { id: u64, draft: ComposeState, draft_copy: Option<Email> },
+    /// `id` es la copia local en Borradores; `previous`, cómo estaba antes (si ya era
+    /// un borrador).
+    SaveDraft { id: u64, previous: Option<Email>, draft: ComposeState },
+    DeleteDraft { email: Email },
 }
 
 struct Moved {
@@ -78,6 +85,21 @@ impl App {
         self.emails.iter().position(|e| e.id == id)
     }
 
+    /// Quita un correo de la lista (sin tocar el servidor) y lo devuelve.
+    pub(crate) fn take_email(&mut self, id: u64) -> Option<Email> {
+        let mut taken = None;
+        self.keeping_selection(|app| taken = app.index_of(id).map(|i| app.emails.remove(i)));
+        taken
+    }
+
+    /// Vuelve a poner un correo en la lista, en su sitio por fecha.
+    fn put_back(&mut self, email: Email) {
+        self.keeping_selection(|app| {
+            app.emails.push(email);
+            app.emails.sort_by_key(|e| std::cmp::Reverse(e.received_at));
+        });
+    }
+
     /// `true` (y lo avisa) si el correo `i` se está moviendo y no se puede tocar.
     pub(crate) fn busy(&mut self, i: usize) -> bool {
         let busy = self.changes.is_moving(self.emails[i].id);
@@ -88,7 +110,7 @@ impl App {
     }
 
     /// Lo hace y deja seleccionado el mismo correo, aunque se muevan los de alrededor.
-    fn keeping_selection(&mut self, f: impl FnOnce(&mut Self)) {
+    pub(crate) fn keeping_selection(&mut self, f: impl FnOnce(&mut Self)) {
         let selected = self.current().map(|e| e.id);
         f(self);
         match selected.and_then(|id| self.visible().iter().position(|&i| self.emails[i].id == id)) {
@@ -161,11 +183,58 @@ impl App {
         count
     }
 
-    /// Envía un correo cuya copia local (`id`) ya está en Enviados.
-    pub(crate) fn send_draft(&mut self, id: u64, draft: ComposeState) {
-        let message = Outgoing { to: draft.to.clone(), subject: draft.subject.clone(), body: draft.body.clone(), in_reply_to: draft.in_reply_to.clone() };
-        self.toast("Enviando…", ToastKind::Info);
-        self.submit(Change::Send(message), Undo::Send { id, draft });
+    /// Envía un correo cuya copia local (`id`) ya está en Enviados. Si era un
+    /// borrador (`draft_copy`, ya fuera de la lista), el servidor lo borra al enviar.
+    pub(crate) fn send_draft(&mut self, id: u64, draft: ComposeState, draft_copy: Option<Email>) {
+        let mut message: Outgoing = draft.outgoing();
+        message.replaces_draft = draft_copy.as_ref().map(|e| e.uid).filter(|&u| u != 0);
+        if let Some(uid) = message.replaces_draft {
+            self.changes.gone.insert((Folder::Drafts, uid));
+        }
+        self.toast(if draft.attachments.is_empty() { "Enviando…" } else { "Enviando con los adjuntos…" }, ToastKind::Info);
+        self.submit(Change::Send(message), Undo::Send { id, draft, draft_copy });
+    }
+
+    /// Guarda en Borradores lo que se estaba escribiendo, aquí y en el servidor. Si
+    /// ya era un borrador, lo sustituye.
+    pub(crate) fn store_draft(&mut self, mut draft: ComposeState) {
+        let previous = draft.draft.and_then(|id| self.index_of(id)).map(|i| self.emails[i].clone());
+        let id = previous.as_ref().map_or_else(|| self.new_email_id(), |e| e.id);
+        let email = draft_email(id, &draft, self);
+        self.keeping_selection(|app| {
+            match app.index_of(id) {
+                Some(i) => app.emails[i] = email,
+                None => app.emails.push(email),
+            }
+            app.emails.sort_by_key(|e| std::cmp::Reverse(e.received_at));
+        });
+        draft.draft = Some(id);
+        if self.worker.is_none() {
+            self.toast("Borrador guardado", ToastKind::Success);
+            return;
+        }
+        let mut message = draft.outgoing();
+        message.replaces_draft = previous.as_ref().map(|e| e.uid).filter(|&u| u != 0);
+        if let Some(uid) = message.replaces_draft {
+            self.changes.gone.insert((Folder::Drafts, uid));
+        }
+        // Hasta que el servidor diga su uid, el borrador no se puede tocar.
+        self.changes.moving.insert(id);
+        self.toast("Guardando el borrador…", ToastKind::Info);
+        self.submit(Change::SaveDraft(message), Undo::SaveDraft { id, previous, draft });
+    }
+
+    /// Descarta lo que se estaba escribiendo y, si era un borrador, lo borra.
+    pub(crate) fn discard(&mut self, draft: &ComposeState) {
+        let Some(email) = draft.draft.and_then(|id| self.take_email(id)) else {
+            self.toast("Mensaje descartado", ToastKind::Info);
+            return;
+        };
+        self.toast("Borrador descartado", ToastKind::Info);
+        if email.uid != 0 && self.worker.is_some() {
+            self.changes.gone.insert((Folder::Drafts, email.uid));
+            self.submit(Change::DeleteDraft { uid: email.uid }, Undo::DeleteDraft { email });
+        }
     }
 
     /// La respuesta del servidor a un cambio.
@@ -209,10 +278,21 @@ impl App {
                     }
                 }
             }
-            Undo::Send { draft, .. } => {
-                let subject = if draft.subject.trim().is_empty() { "(sin asunto)" } else { draft.subject.trim() };
-                self.toast(format!("Enviado: {subject}"), ToastKind::Success);
+            Undo::Send { draft, .. } => self.toast(format!("Enviado: {}", draft.subject_or_default()), ToastKind::Success),
+            Undo::SaveDraft { id, .. } => {
+                self.changes.moving.remove(&id);
+                if let Some(i) = self.index_of(id) {
+                    let e = &mut self.emails[i];
+                    e.uid = new_uids.first().map_or(0, |&(_, new)| new);
+                    // Así guarda los borradores `smtp::build`: el texto es la parte 1 y
+                    // cada adjunto la siguiente.
+                    for (n, a) in e.attachments.iter_mut().enumerate() {
+                        a.part = vec![n as u32 + 2];
+                    }
+                }
+                self.toast("Borrador guardado", ToastKind::Success);
             }
+            Undo::DeleteDraft { .. } => {}
         }
     }
 
@@ -226,6 +306,8 @@ impl App {
             Undo::Move { to: Folder::Trash, .. } => "mover a la papelera",
             Undo::Move { .. } => "mover",
             Undo::Send { .. } => "enviar",
+            Undo::SaveDraft { .. } => "guardar el borrador",
+            Undo::DeleteDraft { .. } => "descartar el borrador",
         };
         self.toast(format!("No se pudo {what}: {why}"), ToastKind::Warning);
         match undo {
@@ -246,13 +328,30 @@ impl App {
                     }
                 }
             }),
-            Undo::Send { id, draft } => {
-                self.keeping_selection(|app| {
-                    if let Some(i) = app.index_of(id) {
-                        app.emails.remove(i);
-                    }
-                });
+            Undo::Send { id, draft, draft_copy } => {
+                self.take_email(id);
+                if let Some(copy) = draft_copy {
+                    self.changes.gone.remove(&(Folder::Drafts, copy.uid));
+                    self.put_back(copy);
+                }
                 self.changes.unsent = Some(draft);
+            }
+            Undo::SaveDraft { id, previous, mut draft } => {
+                self.changes.moving.remove(&id);
+                self.take_email(id);
+                draft.draft = None;
+                if let Some(previous) = previous {
+                    self.changes.gone.remove(&(Folder::Drafts, previous.uid));
+                    draft.draft = Some(previous.id);
+                    self.put_back(previous);
+                }
+                // Lo escrito no se pierde: la ventana se vuelve a abrir.
+                draft.dirty = true;
+                self.changes.unsent = Some(draft);
+            }
+            Undo::DeleteDraft { email } => {
+                self.changes.gone.remove(&(Folder::Drafts, email.uid));
+                self.put_back(email);
             }
         }
     }
@@ -290,6 +389,7 @@ mod tests {
             body: vec![Block::Text("hola".into())],
             partial: None,
             message_id: Some(format!("{uid}@x.com")),
+            in_reply_to: None,
         }
     }
 
@@ -497,5 +597,298 @@ mod tests {
         assert_eq!(app.changes.in_flight(), 0);
         let e = app.emails.iter().find(|e| e.id == id).unwrap();
         assert_eq!((e.folder, e.starred), (Folder::Archive, !starred));
+    }
+
+    // ── Reenviar, adjuntos y borradores ─────────────────────────────────
+
+    use crate::backend::Source;
+    use crate::compose::ComposeKind;
+    use crate::model::Attachment;
+
+    fn ctrl(app: &mut App, c: char) {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    fn compose(app: &App) -> &crate::app::ComposeState {
+        match &app.overlay {
+            Overlay::Compose(s) => s,
+            _ => panic!("no está abierta la ventana de redactar"),
+        }
+    }
+
+    /// Envía lo que está en la ventana de redactar sin esperar el plazo para deshacer.
+    fn send_open(app: &mut App) {
+        ctrl(app, 's');
+        app.pending.as_mut().expect("en cola para enviar").started = Instant::now() - crate::app::UNDO_WINDOW;
+        app.tick();
+    }
+
+    fn show(app: &mut App, folder: Folder) {
+        app.sidebar_idx = app.sidebar.iter().position(|&s| s == SidebarItem::Folder(folder)).unwrap();
+        app.list_idx = 0;
+        app.focus = Focus::List;
+    }
+
+    fn in_folder(app: &App, folder: Folder) -> Vec<&Email> {
+        app.emails.iter().filter(|e| e.folder == folder).collect()
+    }
+
+    fn with_attachment(mut e: Email) -> Email {
+        e.attachments = vec![Attachment { name: "plano.pdf".into(), size: "2 MB".into(), part: vec![2] }];
+        e
+    }
+
+    fn scratch_file(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("termail-{}-{name}", std::process::id()));
+        std::fs::write(&path, b"contenido de prueba").unwrap();
+        path
+    }
+
+    #[test]
+    fn forwarding_takes_the_text_and_the_attachments() {
+        let mut app = app_with(vec![with_attachment(email(5, 1))]);
+        press(&mut app, KeyCode::Char('f'));
+        let s = compose(&app);
+        assert_eq!((s.kind, s.subject.as_str(), s.to.as_str()), (ComposeKind::Forward, "Fwd: Asunto 5", ""));
+        let quoted = s.quoted.as_deref().unwrap();
+        assert!(quoted.starts_with("---------- Mensaje reenviado ----------\nDe: Remitente 5 <r5@x.com>\n"), "{quoted}");
+        assert!(quoted.contains("Asunto: Asunto 5") && quoted.ends_with("\n\nhola"), "{quoted}");
+        assert_eq!(s.attachments[0].source, Source::Part { folder: Folder::Inbox, uid: 5, part: vec![2] });
+
+        write(&mut app, "ana@x.com");
+        send_open(&mut app);
+        let sent = in_folder(&app, Folder::Sent);
+        assert_eq!(sent[0].attachments.len(), 1, "la copia en Enviados lleva el adjunto");
+        assert_eq!(toast(&app), "Enviando con los adjuntos…");
+        settled(&mut app);
+        assert_eq!(toast(&app), "Enviado: Fwd: Asunto 5");
+        app.shutdown();
+    }
+
+    #[test]
+    fn if_the_original_is_gone_the_forward_fails_and_comes_back() {
+        let mut app = app_with(vec![with_attachment(email(MockBackend::MISSING_UID, 1))]);
+        press(&mut app, KeyCode::Char('f'));
+        write(&mut app, "ana@x.com");
+        send_open(&mut app);
+        settled(&mut app);
+        assert!(in_folder(&app, Folder::Sent).is_empty());
+        assert!(toast(&app).starts_with("No se pudo enviar: "), "{}", toast(&app));
+        app.tick();
+        assert_eq!(compose(&app).attachments.len(), 1, "el reenvío vuelve con su adjunto");
+        app.shutdown();
+    }
+
+    #[test]
+    fn attachments_of_a_message_not_on_the_server_are_left_out() {
+        let mut app = app_with(vec![with_attachment(email(0, 1))]);
+        press(&mut app, KeyCode::Char('f'));
+        assert!(compose(&app).attachments.is_empty());
+        assert_eq!(toast(&app), "Un adjunto no se puede reenviar: el correo aún no está en el servidor");
+        app.shutdown();
+    }
+
+    #[test]
+    fn a_file_is_attached_by_its_path_and_sent() {
+        let file = scratch_file("adjunto.txt");
+        let mut app = app_with(vec![]);
+        press(&mut app, KeyCode::Char('c'));
+        write(&mut app, "ana@x.com");
+        ctrl(&mut app, 'a');
+        write(&mut app, &file.display().to_string());
+        press(&mut app, KeyCode::Enter);
+        let s = compose(&app);
+        assert!(s.picking.is_none() && s.dirty);
+        assert_eq!(s.attachments[0].source, Source::File(file.canonicalize().unwrap()));
+        assert!(toast(&app).starts_with("Adjuntado: "), "{}", toast(&app));
+
+        // Una ruta que no existe se avisa y se puede corregir.
+        ctrl(&mut app, 'a');
+        write(&mut app, "/no/existe.pdf");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(toast(&app), "No existe «/no/existe.pdf»");
+        assert!(compose(&app).picking.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(compose(&app).picking.is_none(), "esc solo cancela el adjunto, no cierra la ventana");
+
+        send_open(&mut app);
+        settled(&mut app);
+        assert_eq!(toast(&app), "Enviado: (sin asunto)");
+        std::fs::remove_file(file).unwrap();
+        app.shutdown();
+    }
+
+    #[test]
+    fn a_file_deleted_before_sending_reopens_the_draft() {
+        let file = scratch_file("se-borra.txt");
+        let mut app = app_with(vec![]);
+        press(&mut app, KeyCode::Char('c'));
+        write(&mut app, "ana@x.com");
+        ctrl(&mut app, 'a');
+        write(&mut app, &file.display().to_string());
+        press(&mut app, KeyCode::Enter);
+        std::fs::remove_file(&file).unwrap();
+        send_open(&mut app);
+        settled(&mut app);
+        assert!(toast(&app).contains("no se pudo leer"), "{}", toast(&app));
+        app.tick();
+        assert_eq!(compose(&app).attachments.len(), 1);
+        app.shutdown();
+    }
+
+    #[test]
+    fn the_last_attachment_can_be_removed() {
+        let mut app = app_with(vec![with_attachment(email(5, 1))]);
+        press(&mut app, KeyCode::Char('f'));
+        ctrl(&mut app, 'x');
+        assert!(compose(&app).attachments.is_empty());
+        assert_eq!(toast(&app), "Adjunto quitado: plano.pdf");
+        app.shutdown();
+    }
+
+    #[test]
+    fn esc_saves_a_draft_that_can_be_resumed_and_sent() {
+        let mut app = app_with(vec![email(5, 1)]);
+        press(&mut app, KeyCode::Char('c'));
+        write(&mut app, "ana@x.com");
+        press(&mut app, KeyCode::Tab);
+        write(&mut app, "Plan");
+        press(&mut app, KeyCode::Tab);
+        write(&mut app, "Primera idea");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.overlay, Overlay::None));
+        let draft = in_folder(&app, Folder::Drafts)[0].clone();
+        assert_eq!((draft.subject.as_str(), draft.uid), ("Plan", 0), "se ve ya; el uid, cuando conteste el servidor");
+        assert!(app.changes.is_moving(draft.id));
+        settled(&mut app);
+        assert_eq!(toast(&app), "Borrador guardado");
+        let first_uid = in_folder(&app, Folder::Drafts)[0].uid;
+        assert!(first_uid >= MockBackend::FIRST_DRAFT_UID);
+
+        // Enter en Borradores lo retoma tal como estaba.
+        show(&mut app, Folder::Drafts);
+        press(&mut app, KeyCode::Enter);
+        let s = compose(&app);
+        assert_eq!((s.kind, s.to.as_str(), s.subject.as_str(), s.body.as_str()), (ComposeKind::Draft, "ana@x.com", "Plan", "Primera idea"));
+        assert_eq!(s.draft, Some(draft.id));
+
+        // Guardarlo otra vez lo sustituye: sigue habiendo uno, con otro uid.
+        write(&mut app, ", y otra");
+        press(&mut app, KeyCode::Esc);
+        settled(&mut app);
+        let drafts = in_folder(&app, Folder::Drafts);
+        assert_eq!(drafts.len(), 1);
+        assert_ne!(drafts[0].uid, first_uid);
+        assert!(app.changes.is_gone(Folder::Drafts, first_uid), "el viejo no vuelve aunque lo traiga un trozo tardío");
+
+        // Enviarlo lo saca de Borradores.
+        press(&mut app, KeyCode::Enter);
+        send_open(&mut app);
+        assert!(in_folder(&app, Folder::Drafts).is_empty());
+        assert_eq!(in_folder(&app, Folder::Sent)[0].subject, "Plan");
+        settled(&mut app);
+        assert_eq!(toast(&app), "Enviado: Plan");
+        app.shutdown();
+    }
+
+    #[test]
+    fn closing_without_changes_saves_nothing() {
+        let mut app = app_with(vec![]);
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Esc);
+        assert!(in_folder(&app, Folder::Drafts).is_empty());
+        assert_eq!(app.changes.in_flight(), 0);
+
+        let mut d = email(7, 1);
+        d.folder = Folder::Drafts;
+        let mut app = app_with(vec![d]);
+        show(&mut app, Folder::Drafts);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.changes.in_flight(), 0, "un borrador abierto y cerrado tal cual no se vuelve a subir");
+        app.shutdown();
+    }
+
+    #[test]
+    fn a_draft_the_server_rejects_is_undone_and_reopened() {
+        let mut app = app_with(vec![]);
+        press(&mut app, KeyCode::Char('c'));
+        write(&mut app, MockBackend::BOUNCES);
+        press(&mut app, KeyCode::Esc);
+        settled(&mut app);
+        assert!(in_folder(&app, Folder::Drafts).is_empty());
+        assert!(toast(&app).starts_with("No se pudo guardar el borrador: "), "{}", toast(&app));
+        app.tick();
+        let s = compose(&app);
+        assert_eq!(s.to, MockBackend::BOUNCES);
+        assert!(s.dirty, "cerrarla otra vez lo vuelve a intentar");
+        app.shutdown();
+    }
+
+    #[test]
+    fn discarding_a_draft_deletes_it_and_a_failure_brings_it_back() {
+        let mut ok = email(7, 1);
+        ok.folder = Folder::Drafts;
+        let mut missing = email(MockBackend::MISSING_UID, 2);
+        missing.folder = Folder::Drafts;
+        let mut app = app_with(vec![ok, missing]);
+        show(&mut app, Folder::Drafts);
+
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'd');
+        assert_eq!(toast(&app), "Borrador descartado");
+        assert_eq!(in_folder(&app, Folder::Drafts).len(), 1);
+        settled(&mut app);
+        assert_eq!(in_folder(&app, Folder::Drafts)[0].uid, MockBackend::MISSING_UID);
+
+        press(&mut app, KeyCode::Enter);
+        ctrl(&mut app, 'd');
+        assert!(in_folder(&app, Folder::Drafts).is_empty());
+        settled(&mut app);
+        assert_eq!(in_folder(&app, Folder::Drafts).len(), 1, "volvió");
+        assert!(toast(&app).starts_with("No se pudo descartar el borrador: "), "{}", toast(&app));
+        app.shutdown();
+    }
+
+    #[test]
+    fn a_draft_that_fails_to_send_goes_back_to_drafts() {
+        let mut d = email(7, 1);
+        d.folder = Folder::Drafts;
+        d.to = MockBackend::BOUNCES.into();
+        let mut app = app_with(vec![d]);
+        show(&mut app, Folder::Drafts);
+        press(&mut app, KeyCode::Enter);
+        send_open(&mut app);
+        assert!(in_folder(&app, Folder::Drafts).is_empty());
+        settled(&mut app);
+        assert_eq!(in_folder(&app, Folder::Drafts)[0].uid, 7, "el borrador vuelve con su uid");
+        assert!(in_folder(&app, Folder::Sent).is_empty());
+        app.tick();
+        assert!(compose(&app).draft.is_some(), "y la ventana sigue siendo ese borrador");
+        app.shutdown();
+    }
+
+    #[test]
+    fn ctrl_c_keeps_what_you_were_writing() {
+        let mut app = app_with(vec![]);
+        press(&mut app, KeyCode::Char('c'));
+        write(&mut app, "ana@x.com");
+        ctrl(&mut app, 'c');
+        assert!(app.quit);
+        assert_eq!(in_folder(&app, Folder::Drafts).len(), 1);
+        assert_eq!(app.changes.in_flight(), 1);
+        app.shutdown();
+    }
+
+    #[test]
+    fn quitting_sends_what_was_waiting_to_be_sent() {
+        let mut app = app_with(vec![]);
+        press(&mut app, KeyCode::Char('c'));
+        write(&mut app, "ana@x.com");
+        ctrl(&mut app, 's');
+        assert!(app.pending.is_some());
+        app.shutdown();
+        assert!(app.pending.is_none());
+        assert_eq!(in_folder(&app, Folder::Sent).len(), 1);
     }
 }

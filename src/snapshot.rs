@@ -16,7 +16,7 @@ use crate::app::{App, Focus};
 use crate::ui;
 
 pub const SCENES: &[&str] = &[
-    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "newsletters", "compose", "sending", "help", "medium", "connecting", "syncing", "offline",
+    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "newsletters", "compose", "attach", "forward", "sending", "help", "medium", "connecting", "syncing", "offline",
 ];
 
 fn press(app: &mut App, code: KeyCode) {
@@ -80,7 +80,28 @@ fn setup(scene: &str) -> App {
             press(&mut app, KeyCode::Enter);
             press(&mut app, KeyCode::Enter);
             typing(&mut app, "Te paso el prototipo de termail para que lo revises antes del viernes. Adjunto una captura de la vista principal.");
+            if let crate::app::Overlay::Compose(s) = &mut app.overlay {
+                s.attachments.push(crate::backend::Attached {
+                    name: "captura-termail.png".into(),
+                    size: "1.2 MB".into(),
+                    bytes: 1_258_291,
+                    source: crate::backend::Source::File("/tmp/captura-termail.png".into()),
+                });
+            }
+        }
+        "attach" => {
+            press(&mut app, KeyCode::Char('c'));
+            typing(&mut app, "andrea.salas@estudionorte.pe");
             app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+            typing(&mut app, "~/Documentos/prototipo-term");
+        }
+        "forward" => {
+            press(&mut app, KeyCode::Char('f'));
+            typing(&mut app, "andrea.salas@estudionorte.pe");
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Tab);
+            typing(&mut app, "Andrea, mira lo que nos manda Lucía.");
+            app.toast = None;
         }
         "sending" => {
             press(&mut app, KeyCode::Char('c'));

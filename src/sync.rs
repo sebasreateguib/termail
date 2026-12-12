@@ -103,9 +103,17 @@ impl crate::app::App {
     }
 
     /// Termina el hilo del servidor y cierra la sesión (espera un poco como mucho).
+    ///
+    /// Un correo que esperaba su plazo para deshacer el envío se envía ya: salir no es
+    /// cancelarlo. Si hay cambios camino del servidor (un envío, un borrador), se
+    /// espera más para que lleguen.
     pub fn shutdown(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.deliver(pending.draft);
+        }
         if let Some(worker) = self.worker.take() {
-            worker.shutdown(Duration::from_millis(1500));
+            let wait = if self.changes.in_flight() > 0 { Duration::from_secs(30) } else { Duration::from_millis(1500) };
+            worker.shutdown(wait);
         }
     }
 
@@ -377,6 +385,7 @@ mod tests {
             body: vec![Block::Text("principio".into())],
             partial: None,
             message_id: None,
+            in_reply_to: None,
         }
     }
 

@@ -7,7 +7,7 @@ use jiff::civil::date;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 
-use crate::backend::{BackendError, MailBackend, Mark, Outgoing, Overview, Page, Result, Text};
+use crate::backend::{BackendError, MailBackend, Mark, Outgoing, Overview, Page, Result, Source, Text};
 use crate::model::*;
 use crate::theme;
 
@@ -60,11 +60,12 @@ fn mail(
         body,
         partial: None,
         message_id: None,
+        in_reply_to: None,
     }
 }
 
 fn att(name: &str, size: &str) -> Attachment {
-    Attachment { name: name.to_string(), size: size.to_string() }
+    Attachment { name: name.to_string(), size: size.to_string(), part: vec![] }
 }
 
 pub fn emails() -> Vec<Email> {
@@ -439,7 +440,7 @@ pub fn newsletters() -> Vec<Newsletter> {
 /// Los cambios (marcas, mover, enviar) no se guardan en ningún sitio, pero contestan
 /// como lo haría un servidor, para probar el camino entero. Para probar los fallos:
 /// los uid desde [`MockBackend::MISSING_UID`] no existen, y a [`MockBackend::BOUNCES`]
-/// no se puede enviar.
+/// no se puede enviar ni guardar un borrador. Los adjuntos de archivo se leen de verdad.
 pub struct MockBackend;
 
 impl MockBackend {
@@ -447,6 +448,23 @@ impl MockBackend {
     pub const BOUNCES: &str = "rebota@ejemplo.com";
     /// Al mover, el uid nuevo es el viejo más esto.
     pub const MOVED_UID_OFFSET: u32 = 1_000;
+    /// Los borradores guardados reciben uids a partir de aquí.
+    pub const FIRST_DRAFT_UID: u32 = 50_000;
+
+    fn check_message(message: &Outgoing) -> Result<()> {
+        if message.to.contains(Self::BOUNCES) {
+            return Err(BackendError(format!("{}: la dirección no existe", Self::BOUNCES)));
+        }
+        for a in &message.attachments {
+            match &a.source {
+                Source::File(path) => {
+                    std::fs::metadata(path).map_err(|e| BackendError(format!("no se pudo leer «{}»: {e}", path.display())))?;
+                }
+                Source::Part { uid, .. } => Self::check(&[*uid])?,
+            }
+        }
+        Ok(())
+    }
 
     fn check(uids: &[u32]) -> Result<()> {
         match uids.iter().find(|&&u| u >= Self::MISSING_UID) {
@@ -492,10 +510,18 @@ impl MailBackend for MockBackend {
     }
 
     async fn send(&self, message: &Outgoing) -> Result<()> {
-        if message.to.contains(Self::BOUNCES) {
-            return Err(BackendError(format!("{}: la dirección no existe", Self::BOUNCES)));
-        }
-        Ok(())
+        Self::check_message(message)
+    }
+
+    async fn save_draft(&self, message: &Outgoing) -> Result<u32> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(MockBackend::FIRST_DRAFT_UID);
+        Self::check_message(message)?;
+        Ok(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    async fn delete_draft(&self, uid: u32) -> Result<()> {
+        Self::check(&[uid])
     }
 
     async fn close(self) {}

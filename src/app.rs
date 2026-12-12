@@ -10,7 +10,8 @@ use jiff::ZonedDateTime;
 use crate::backend::{Mailbox, Mark};
 use crate::changes::Changes;
 use crate::dates;
-use crate::model::{Account, Attachment, Block, Email, Folder, Label, Newsletter, SubStatus};
+pub use crate::compose::{ComposeField, ComposeState};
+use crate::model::{Account, Block, Email, Folder, Label, Newsletter, SubStatus};
 use crate::sync::{FullTexts, Sync};
 use crate::worker::Worker;
 
@@ -51,24 +52,6 @@ pub struct SearchState {
 
 pub struct NewslettersState {
     pub selected: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ComposeField {
-    To,
-    Subject,
-    Body,
-}
-
-#[derive(Clone)]
-pub struct ComposeState {
-    pub to: String,
-    pub subject: String,
-    pub body: String,
-    pub field: ComposeField,
-    pub attachments: Vec<Attachment>,
-    /// Si es una respuesta, el `Message-ID` del correo al que responde.
-    pub in_reply_to: Option<String>,
 }
 
 pub enum Overlay {
@@ -285,6 +268,12 @@ impl App {
 
     pub fn on_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Lo que se estaba escribiendo no se pierde: queda en Borradores.
+            if let Overlay::Compose(state) = std::mem::replace(&mut self.overlay, Overlay::None)
+                && state.dirty
+            {
+                self.store_draft(state);
+            }
             self.quit = true;
             return;
         }
@@ -315,12 +304,9 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.overlay = Overlay::Help,
             KeyCode::Char('/') => self.open_search(),
-            KeyCode::Char('c') => self.open_compose(None),
-            KeyCode::Char('r') => {
-                if let Some(i) = self.current_index() {
-                    self.open_compose(Some(i));
-                }
-            }
+            KeyCode::Char('c') => self.open_compose(),
+            KeyCode::Char('r') => self.with_current(|app, i| app.open_reply(i)),
+            KeyCode::Char('f') => self.with_current(|app, i| app.open_forward(i)),
             KeyCode::Char('U') => {
                 self.overlay = Overlay::Newsletters(NewslettersState { selected: 0 })
             }
@@ -341,6 +327,8 @@ impl App {
 
             KeyCode::Enter => match self.focus {
                 Focus::Sidebar => self.focus = Focus::List,
+                // Un borrador se abre para seguir escribiéndolo.
+                Focus::List if self.current().is_some_and(|e| e.folder == Folder::Drafts) => self.with_current(|app, i| app.open_draft(i)),
                 Focus::List if visible_len > 0 => self.open_reader(),
                 _ => {}
             },
@@ -621,97 +609,7 @@ impl App {
         self.overlay = Overlay::Newsletters(state);
     }
 
-    // ── Redactar ────────────────────────────────────────────────────────
-
-    fn open_compose(&mut self, reply_to: Option<usize>) {
-        let state = match reply_to {
-            Some(i) => {
-                let e = &self.emails[i];
-                let subject = if e.subject.starts_with("Re:") {
-                    e.subject.clone()
-                } else {
-                    format!("Re: {}", e.subject)
-                };
-                ComposeState {
-                    to: e.addr.to_string(),
-                    subject,
-                    body: String::new(),
-                    field: ComposeField::Body,
-                    attachments: vec![],
-                    in_reply_to: e.message_id.clone(),
-                }
-            }
-            None => ComposeState {
-                to: String::new(),
-                subject: String::new(),
-                body: String::new(),
-                field: ComposeField::To,
-                attachments: vec![],
-                in_reply_to: None,
-            },
-        };
-        self.overlay = Overlay::Compose(state);
-    }
-
-    fn on_key_compose(&mut self, mut state: ComposeState, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Esc => {
-                if !state.body.trim().is_empty() || !state.subject.trim().is_empty() {
-                    self.toast("Borrador guardado", ToastKind::Info);
-                }
-                return;
-            }
-            KeyCode::Char('s') if ctrl => match crate::smtp::recipients(&state.to) {
-                Err(problem) => {
-                    let mut chars = problem.chars();
-                    let problem: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
-                    self.toast(problem, ToastKind::Warning);
-                    state.field = ComposeField::To;
-                }
-                Ok(_) => {
-                    self.pending = Some(PendingSend { draft: state, started: Instant::now() });
-                    return;
-                }
-            },
-            // Adjuntar de verdad aún no existe: con una cuenta real no se finge.
-            KeyCode::Char('a') if ctrl && self.worker.is_some() => {
-                self.toast("Adjuntar archivos todavía no está disponible", ToastKind::Warning);
-            }
-            KeyCode::Char('a') if ctrl => {
-                if state.attachments.is_empty() {
-                    state.attachments.push(Attachment { name: "captura-termail.png".into(), size: "1.2 MB".into() });
-                } else {
-                    state.attachments.clear();
-                }
-            }
-            KeyCode::Tab => {
-                state.field = match state.field {
-                    ComposeField::To => ComposeField::Subject,
-                    ComposeField::Subject => ComposeField::Body,
-                    ComposeField::Body => ComposeField::To,
-                }
-            }
-            KeyCode::BackTab => {
-                state.field = match state.field {
-                    ComposeField::To => ComposeField::Body,
-                    ComposeField::Subject => ComposeField::To,
-                    ComposeField::Body => ComposeField::Subject,
-                }
-            }
-            KeyCode::Enter => match state.field {
-                ComposeField::To => state.field = ComposeField::Subject,
-                ComposeField::Subject => state.field = ComposeField::Body,
-                ComposeField::Body => state.body.push('\n'),
-            },
-            KeyCode::Backspace => {
-                field_mut(&mut state).pop();
-            }
-            KeyCode::Char(c) if !ctrl => field_mut(&mut state).push(c),
-            _ => {}
-        }
-        self.overlay = Overlay::Compose(state);
-    }
+    // ── Enviar ──────────────────────────────────────────────────────────
 
     fn undo_send(&mut self) {
         if let Some(pending) = self.pending.take() {
@@ -721,10 +619,12 @@ impl App {
     }
 
     /// Pone una copia en Enviados y, con una cuenta real, lo envía. Con datos de
-    /// prueba no se envía nada.
-    fn deliver(&mut self, draft: ComposeState) {
-        let subject = if draft.subject.trim().is_empty() { "(sin asunto)".to_string() } else { draft.subject.clone() };
-        let preview: String = draft.body.lines().next().unwrap_or("").chars().take(80).collect();
+    /// prueba no se envía nada. Si era un borrador, sale de Borradores.
+    pub(crate) fn deliver(&mut self, draft: ComposeState) {
+        let subject = draft.subject_or_default();
+        let body = draft.full_body();
+        let preview: String = body.lines().next().unwrap_or("").chars().take(80).collect();
+        let draft_copy = draft.draft.and_then(|id| self.take_email(id));
 
         let id = self.new_email_id();
         self.emails.insert(
@@ -742,11 +642,12 @@ impl App {
                 unread: false,
                 starred: false,
                 labels: vec![],
-                attachments: draft.attachments.clone(),
+                attachments: draft.local_attachments(),
                 newsletter: false,
-                body: vec![Block::Text(draft.body.clone())],
+                body: vec![Block::Text(body)],
                 partial: None,
                 message_id: None,
+                in_reply_to: draft.in_reply_to.clone(),
             },
         );
         // Al insertar al principio, la selección se desplaza una posición.
@@ -754,18 +655,10 @@ impl App {
             self.list_idx += 1;
         }
         if self.worker.is_some() {
-            self.send_draft(id, draft);
+            self.send_draft(id, draft, draft_copy);
         } else {
             self.toast(format!("Enviado: {subject}"), ToastKind::Success);
         }
-    }
-}
-
-fn field_mut(state: &mut ComposeState) -> &mut String {
-    match state.field {
-        ComposeField::To => &mut state.to,
-        ComposeField::Subject => &mut state.subject,
-        ComposeField::Body => &mut state.body,
     }
 }
 

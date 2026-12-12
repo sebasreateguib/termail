@@ -284,8 +284,7 @@ fn newsletters(frame: &mut Frame, area: Rect, app: &App, s: &NewslettersState) {
 
 fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
     let rect = centered(area, 96, 30);
-    let title = if s.subject.starts_with("Re:") { "Responder" } else { "Nuevo mensaje" };
-    let inner = window(frame, rect, title, ACCENT);
+    let inner = window(frame, rect, s.kind.title(), ACCENT);
     let w = inner.width as usize;
 
     let [from, to, subject, rule, body, attachments, actions] = Layout::vertical([
@@ -329,7 +328,7 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
     frame.render_widget(Span::styled("─".repeat(w), Style::new().fg(BORDER)), rule);
 
     // Cuerpo.
-    let active = s.field == ComposeField::Body;
+    let active = s.field == ComposeField::Body && s.picking.is_none();
     let mut lines: Vec<Line> = Vec::new();
     if s.body.is_empty() {
         let mut spans = vec![];
@@ -349,28 +348,54 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
             lines.push(Line::from(spans));
         }
     }
+    // Lo que se escribe tiene que verse: se baja lo justo para que el cursor quede a
+    // la vista. Lo reenviado va debajo, atenuado, y se ve si cabe.
     let skip = lines.len().saturating_sub(body.height as usize);
+    if let Some(quoted) = &s.quoted {
+        lines.push(Line::raw(""));
+        lines.extend(text::wrap(quoted, w.saturating_sub(1)).into_iter().map(|l| Line::from(Span::styled(l, Style::new().fg(MUTED)))));
+    }
     frame.render_widget(Paragraph::new(lines).scroll((skip as u16, 0)), body);
 
-    // Adjuntos.
-    let att_line = if s.attachments.is_empty() {
-        Line::from(vec![
+    // Adjuntos, o la ruta del archivo que se está adjuntando.
+    let att_lines: Vec<Line> = if let Some(input) = &s.picking {
+        vec![
+            Line::from(vec![
+                Span::styled("▤ Adjuntar ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled(input.clone(), Style::new().fg(TEXT)),
+                cursor(app),
+            ]),
+            Line::from(Span::styled("  Escribe o arrastra aquí la ruta · tab completa · enter adjunta · esc cancela", Style::new().fg(MUTED))),
+        ]
+    } else if s.attachments.is_empty() {
+        vec![Line::from(vec![
             Span::styled("▤ ", Style::new().fg(MUTED)),
             Span::styled("Sin adjuntos · ", Style::new().fg(MUTED)),
             Span::styled("ctrl+a", Style::new().fg(ACCENT)),
             Span::styled(" para adjuntar un archivo", Style::new().fg(MUTED)),
-        ])
+        ])]
     } else {
-        let mut spans = vec![];
+        // Las fichas pasan a la línea de abajo cuando no caben.
+        let mut rows: Vec<Vec<Span>> = vec![vec![]];
+        let mut used = 0;
         for a in &s.attachments {
-            spans.push(Span::styled(" ▣ ", Style::new().fg(MAUVE).bg(SELECTION)));
-            spans.push(Span::styled(format!("{}  ", a.name), Style::new().fg(TEXT).bg(SELECTION)));
-            spans.push(Span::styled(format!("{} ", a.size), Style::new().fg(MUTED).bg(SELECTION)));
-            spans.push(Span::raw("  "));
+            let chip = vec![
+                Span::styled(" ▣ ", Style::new().fg(MAUVE).bg(SELECTION)),
+                Span::styled(format!("{}  ", a.name), Style::new().fg(TEXT).bg(SELECTION)),
+                Span::styled(format!("{} ", a.size), Style::new().fg(MUTED).bg(SELECTION)),
+                Span::raw("  "),
+            ];
+            let cw: usize = chip.iter().map(|s| text::width(&s.content)).sum();
+            if used + cw > w && used > 0 {
+                rows.push(vec![]);
+                used = 0;
+            }
+            used += cw;
+            rows.last_mut().expect("hay una fila").extend(chip);
         }
-        Line::from(spans)
+        rows.into_iter().map(Line::from).collect()
     };
-    frame.render_widget(att_line, attachments);
+    frame.render_widget(Paragraph::new(att_lines), attachments);
 
     let send = text::spread(
         vec![Span::styled("Podrás deshacer el envío durante 5 segundos", Style::new().fg(MUTED))],
@@ -386,7 +411,7 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
 // ── Ayuda ────────────────────────────────────────────────────────────────
 
 fn help(frame: &mut Frame, area: Rect) {
-    let rect = centered(area, 96, 21);
+    let rect = centered(area, 96, 24);
     let inner = window(frame, rect, "Atajos de teclado", ACCENT);
     let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
         .spacing(4)
@@ -418,6 +443,16 @@ fn help(frame: &mut Frame, area: Rect) {
             ("g / G", "inicio / final"),
         ],
     );
+    l.extend(section(
+        "AL REDACTAR",
+        &[
+            ("ctrl+s", "enviar"),
+            ("ctrl+a", "adjuntar un archivo"),
+            ("ctrl+x", "quitar el último adjunto"),
+            ("ctrl+d", "descartar"),
+            ("esc", "guardar en Borradores"),
+        ],
+    ));
     l.extend(section("GENERAL", &[("?", "esta ayuda"), ("q", "salir")]));
 
     let mut r = section(
@@ -425,6 +460,7 @@ fn help(frame: &mut Frame, area: Rect) {
         &[
             ("c", "redactar"),
             ("r", "responder"),
+            ("f", "reenviar"),
             ("e", "archivar"),
             ("d", "a la papelera"),
             ("s", "destacar"),

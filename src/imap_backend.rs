@@ -2,8 +2,8 @@
 //!
 //! Leer no cambia nada: las carpetas se abren con `EXAMINE` y los mensajes se piden
 //! con `BODY.PEEK`, así que cargar no marca nada como leído. Solo cambian algo en el
-//! servidor las acciones del usuario (`set_mark`, `move_to`), que abren la carpeta
-//! con `SELECT`. Enviar va por SMTP ([`crate::smtp`]).
+//! servidor las acciones del usuario (`set_mark`, `move_to`, los borradores), que
+//! abren la carpeta con `SELECT`. Enviar va por SMTP ([`crate::smtp`]).
 
 use async_imap::imap_proto::rfc4315::UidSetMember;
 use async_imap::imap_proto::{BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding, Response, ResponseCode, SectionPath, Status};
@@ -15,14 +15,14 @@ use futures::TryStreamExt;
 use jiff::{Timestamp, ToSpan, ZonedDateTime};
 use tokio::sync::{Mutex, MutexGuard};
 
-use crate::backend::{BackendError, Mark, MailBackend, Outgoing, Overview, Page, Result, Text};
+use crate::backend::{BackendError, Mark, MailBackend, Outgoing, Overview, Page, Result, Source, Text};
 use crate::credentials::Credentials;
 use crate::imap::{self, ImapSession};
 use crate::mime;
 use crate::model::{Account, Attachment, Email, Folder};
 use crate::provider::{self, Provider};
 use crate::dates;
-use crate::smtp;
+use crate::smtp::{self, Payload};
 
 /// De la parte de texto de cada mensaje se descargan como mucho estos bytes.
 /// Los adjuntos no dependen de esto: se leen de BODYSTRUCTURE.
@@ -69,20 +69,48 @@ fn classify(name: &str, attrs: &[NameAttribute<'_>]) -> Option<Folder> {
 
 /// Los adjuntos de un mensaje, según la estructura MIME que informa el servidor.
 fn attachments_of(structure: &BodyStructure<'_>) -> Vec<Attachment> {
-    fn walk(s: &BodyStructure<'_>, out: &mut Vec<Attachment>) {
+    fn walk(s: &BodyStructure<'_>, path: Vec<u32>, out: &mut Vec<Attachment>) {
         match s {
-            BodyStructure::Multipart { bodies, .. } => bodies.iter().for_each(|b| walk(b, out)),
+            BodyStructure::Multipart { bodies, .. } => {
+                for (i, b) in bodies.iter().enumerate() {
+                    let mut p = path.clone();
+                    p.push(i as u32 + 1);
+                    walk(b, p, out);
+                }
+            }
             BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } | BodyStructure::Message { common, other, .. } => {
-                out.extend(attachment_of(common, other));
+                // Un mensaje de una sola parte es la parte 1.
+                out.extend(attachment_of(common, other, if path.is_empty() { vec![1] } else { path }));
             }
         }
     }
     let mut out = Vec::new();
-    walk(structure, &mut out);
+    walk(structure, vec![], &mut out);
     out
 }
 
-fn attachment_of(common: &BodyContentCommon<'_>, other: &BodyContentSinglePart<'_>) -> Option<Attachment> {
+/// La parte con ese número en la estructura MIME (`[1]` es el propio mensaje si
+/// no tiene varias partes).
+fn part_at<'a, 'b>(s: &'a BodyStructure<'b>, path: &[u32]) -> Option<&'a BodyStructure<'b>> {
+    match (s, path) {
+        (_, []) => Some(s),
+        (BodyStructure::Multipart { bodies, .. }, [n, rest @ ..]) => part_at(bodies.get((*n as usize).checked_sub(1)?)?, rest),
+        (_, [1]) => Some(s),
+        _ => None,
+    }
+}
+
+/// El tipo (`image/png`) y la codificación de transferencia de una parte suelta.
+fn part_kind(s: &BodyStructure<'_>) -> Option<(String, &'static str)> {
+    match s {
+        BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } | BodyStructure::Message { common, other, .. } => {
+            Some((format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase(), encoding_name(&other.transfer_encoding)))
+        }
+        BodyStructure::Multipart { .. } => None,
+    }
+}
+
+fn attachment_of(common: &BodyContentCommon<'_>, other: &BodyContentSinglePart<'_>, part: Vec<u32>) -> Option<Attachment> {
     let param = body_param;
     let disposition = common.disposition.as_ref();
     let name = disposition.and_then(|d| param(&d.params, "filename")).or_else(|| param(&common.ty.params, "name"));
@@ -99,7 +127,7 @@ fn attachment_of(common: &BodyContentCommon<'_>, other: &BodyContentSinglePart<'
         ContentEncoding::Base64 => other.octets as usize / 4 * 3,
         _ => other.octets as usize,
     };
-    Some(Attachment { name: mime::decode_mime_words(&name.unwrap_or_else(|| "adjunto".into())), size: mime::human_size(bytes) })
+    Some(Attachment { name: mime::decode_mime_words(&name.unwrap_or_else(|| "adjunto".into())), size: mime::human_size(bytes), part })
 }
 
 /// `1,2,3,7,9,10` → `1:3,7,9:10`. Los comandos IMAP largos pueden rechazarse.
@@ -186,6 +214,33 @@ impl ImapBackend {
     pub async fn message_count(&self, remote: &str) -> Result<u32> {
         let mut c = self.session().await?;
         Ok(c.session.status(remote, "(MESSAGES)").await.map_err(be)?.exists)
+    }
+
+    /// Los bytes de los adjuntos de un correo: los archivos se leen del disco y las
+    /// partes de otros mensajes se descargan.
+    ///
+    /// Sin sesión (`None`) solo se pueden leer archivos.
+    async fn payloads(&self, mut session: Option<&mut ImapSession>, m: &Outgoing) -> Result<Vec<Payload>> {
+        let mut out = Vec::new();
+        for a in &m.attachments {
+            let (content_type, data) = match &a.source {
+                Source::File(path) => {
+                    let data = tokio::fs::read(path).await.map_err(|e| BackendError(format!("no se pudo leer «{}»: {e}", path.display())))?;
+                    (smtp::content_type_of(&a.name), data)
+                }
+                Source::Part { folder, uid, part } => {
+                    let (Some(session), true) = (session.as_deref_mut(), *uid != 0 && !part.is_empty()) else {
+                        return Err(BackendError(format!("«{}» no está en el servidor", a.name)));
+                    };
+                    fetch_part(session, self.location_of(*folder)?, *uid, part).await?
+                }
+            };
+            out.push(Payload { name: a.name.clone(), content_type, data });
+        }
+        if out.iter().map(|p| p.data.len() as u64).sum::<u64>() > smtp::MAX_ATTACHMENTS {
+            return Err(BackendError("los adjuntos pasan de 25 MB".into()));
+        }
+        Ok(out)
     }
 
     /// La carpeta del servidor que se carga como `folder`.
@@ -298,6 +353,28 @@ async fn uid_move(session: &mut ImapSession, uids: &str, target: &str) -> Result
             };
         }
     }
+}
+
+/// Descarga una parte de un mensaje (un adjunto) ya decodificada, con su tipo.
+async fn fetch_part(session: &mut ImapSession, remote: &str, uid: u32, part: &[u32]) -> Result<(String, Vec<u8>)> {
+    let gone = || BackendError("un adjunto ya no está en el servidor (¿se borró el mensaje original?)".into());
+    session.examine(remote).await.map_err(be)?;
+    let structure: Vec<_> = session.uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)").await.map_err(be)?.try_collect().await.map_err(be)?;
+    let (content_type, encoding) = structure.first().and_then(|f| f.bodystructure()).and_then(|s| part_at(s, part)).and_then(part_kind).ok_or_else(gone)?;
+    let section = part.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+    let fetched: Vec<_> = session.uid_fetch(uid.to_string(), format!("(UID BODY.PEEK[{section}])")).await.map_err(be)?.try_collect().await.map_err(be)?;
+    let wanted = SectionPath::Part(part.to_vec(), None);
+    let bytes = fetched.iter().find_map(|f| f.section(&wanted)).ok_or_else(gone)?;
+    let data = mime::decode_part(bytes, encoding).ok_or_else(|| BackendError("un adjunto del servidor no se pudo decodificar".into()))?;
+    Ok((content_type, data))
+}
+
+/// Borra para siempre un mensaje de una carpeta.
+async fn expunge(session: &mut ImapSession, remote: &str, uid: u32) -> Result<()> {
+    session.select(remote).await.map_err(be)?;
+    let _: Vec<_> = session.uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)").await.map_err(be)?.try_collect().await.map_err(be)?;
+    let _: Vec<_> = session.uid_expunge(uid.to_string()).await.map_err(be)?.try_collect().await.map_err(be)?;
+    Ok(())
 }
 
 /// Una parte de texto de un mensaje y cómo leerla.
@@ -453,7 +530,8 @@ async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, ski
                 uid: item.uid,
                 from: if from.is_empty() { "(sin destinatario)".into() } else { from },
                 addr,
-                to: if h.to_addr.is_empty() { account.to_string() } else { h.to_addr },
+                // Un borrador puede no tener destinatario todavía: se deja vacío.
+                to: if h.to_all.is_empty() && folder != Folder::Drafts { account.to_string() } else { h.to_all },
                 subject: h.subject,
                 preview,
                 received_at: item.received_at,
@@ -465,6 +543,7 @@ async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, ski
                 body,
                 partial: truncated.get(&item.uid).copied(),
                 message_id: h.message_id,
+                in_reply_to: h.in_reply_to,
             }
         })
         .collect();
@@ -575,7 +654,53 @@ impl MailBackend for ImapBackend {
     }
 
     async fn send(&self, message: &Outgoing) -> Result<()> {
-        smtp::send(self.provider, &self.address, &self.password, message).await.map_err(BackendError)
+        // Enviar va por SMTP: IMAP solo hace falta para descargar adjuntos de otros
+        // mensajes o borrar el borrador enviado.
+        let needs_imap = message.replaces_draft.is_some() || message.attachments.iter().any(|a| matches!(a.source, Source::Part { .. }));
+        let mut c = if needs_imap { Some(self.session().await?) } else { None };
+        let files = self.payloads(c.as_mut().map(|c| &mut c.session), message).await?;
+        let built = smtp::build(&self.address, message, files, None, false).map_err(BackendError)?;
+        smtp::send(self.provider, &self.address, &self.password, built).await.map_err(BackendError)?;
+        // Ya se envió: si no se puede borrar el borrador, solo queda uno de más.
+        if let (Some(c), Some(uid)) = (c.as_mut(), message.replaces_draft.filter(|&u| u != 0))
+            && let Ok(drafts) = self.location_of(Folder::Drafts)
+        {
+            let _ = expunge(&mut c.session, drafts, uid).await;
+        }
+        Ok(())
+    }
+
+    async fn save_draft(&self, message: &Outgoing) -> Result<u32> {
+        let drafts = self.location_of(Folder::Drafts)?;
+        let mut c = self.session().await?;
+        let files = self.payloads(Some(&mut c.session), message).await?;
+        let id = smtp::new_message_id(&self.address);
+        let raw = smtp::build(&self.address, message, files, Some(&id), true).map_err(BackendError)?.formatted();
+
+        // `append` no devuelve el uid nuevo (APPENDUID): se busca entre los que haya a
+        // partir del siguiente uid libre, por su Message-ID. Buscar con SEARCH no vale,
+        // porque Gmail tarda unos segundos en indexar lo recién guardado.
+        let next = c.session.examine(drafts).await.map_err(be)?.uid_next.unwrap_or(1);
+        c.session.append(drafts, Some("(\\Draft \\Seen)"), None, &raw).await.map_err(be)?;
+        c.session.examine(drafts).await.map_err(be)?;
+        let fetched: Vec<_> = c.session.uid_fetch(format!("{next}:*"), "(UID BODY.PEEK[HEADER])").await.map_err(be)?.try_collect().await.map_err(be)?;
+        let uid = fetched
+            .iter()
+            .filter(|f| f.header().is_some_and(|h| mime::parse_headers(h).message_id.as_deref() == Some(id.as_str())))
+            .find_map(|f| f.uid)
+            .unwrap_or(0);
+
+        // El borrador nuevo ya está guardado: si el viejo no se puede borrar, queda repetido.
+        if let Some(old) = message.replaces_draft.filter(|&u| u != 0 && u != uid) {
+            let _ = expunge(&mut c.session, drafts, old).await;
+        }
+        Ok(uid)
+    }
+
+    async fn delete_draft(&self, uid: u32) -> Result<()> {
+        let drafts = self.location_of(Folder::Drafts)?;
+        let mut c = self.session().await?;
+        expunge(&mut c.session, drafts, uid).await
     }
 
     async fn close(self) {
@@ -665,6 +790,25 @@ mod tests {
         );
         let a = attachments_of(&tree);
         assert_eq!(a.iter().map(|a| (a.name.as_str(), a.size.as_str())).collect::<Vec<_>>(), vec![("propuesta.pdf", "1.5 MB"), ("datos.zip", "900 B")]);
+        // Cada uno sabe dónde está, para poder descargarlo al reenviar.
+        assert_eq!(a.iter().map(|a| a.part.clone()).collect::<Vec<_>>(), vec![vec![2], vec![4]]);
+        assert_eq!(part_at(&tree, &[2]).and_then(part_kind), Some(("application/pdf".to_string(), "base64")));
+        assert_eq!(part_at(&tree, &[4]).and_then(part_kind), Some(("application/zip".to_string(), "binary")));
+        assert!(part_at(&tree, &[9]).is_none() && part_at(&tree, &[0]).is_none());
+    }
+
+    #[test]
+    fn nested_and_single_part_attachments_have_the_right_path() {
+        // multipart/mixed [ multipart/alternative [plain, html], pdf ]
+        let tree = multi("mixed", vec![multi("alternative", vec![text("plain"), text("html")]), pdf()]);
+        assert_eq!(attachments_of(&tree)[0].part, vec![2]);
+        let deep = multi("mixed", vec![text("plain"), multi("mixed", vec![text("plain"), pdf()])]);
+        assert_eq!(attachments_of(&deep)[0].part, vec![2, 2]);
+        assert_eq!(part_at(&deep, &[2, 2]).and_then(part_kind).map(|k| k.0), Some("application/pdf".into()));
+        // Un mensaje que es solo el archivo: la parte 1.
+        let alone = pdf();
+        assert_eq!(attachments_of(&alone)[0].part, vec![1]);
+        assert!(part_at(&alone, &[1]).and_then(part_kind).is_some());
     }
 
     fn picked(s: &BodyStructure<'_>) -> Option<(String, bool)> {
@@ -934,7 +1078,7 @@ mod tests {
                 to: backend.address.clone(),
                 subject: format!("termail: prueba de envío {token} (se borra sola)"),
                 body: "Correo de prueba de termail: ñandú, acentos y emoji 📬.".into(),
-                in_reply_to: None,
+                ..Default::default()
             };
             backend.send(&message).await.expect("envío por SMTP");
             println!("enviado en {:.1?}", started.elapsed());
@@ -961,6 +1105,73 @@ mod tests {
             purge(&backend, trashed[0].1).await;
             println!("borrado: ok");
         });
+        rt.block_on(backend.close());
+    }
+
+    /// Guarda un borrador con un archivo adjunto, lo sustituye por otro que reutiliza
+    /// ese adjunto desde el servidor (como al retomarlo), comprueba los bytes y lo borra.
+    /// `cargo test real_account_drafts -- --ignored --nocapture`
+    #[test]
+    #[ignore = "usa la cuenta real: crea y borra un borrador de prueba"]
+    fn real_account_drafts_roundtrip() {
+        let (rt, backend) = real_backend();
+        let file = std::env::temp_dir().join(format!("termail-prueba-{}.txt", std::process::id()));
+        let content = "Adjunto de prueba de termail: ñandú 📎".as_bytes().to_vec();
+        std::fs::write(&file, &content).unwrap();
+        rt.block_on(async {
+            let drafts = backend.location_of(Folder::Drafts).expect("la cuenta tiene Borradores").to_string();
+            let attached = |source| crate::backend::Attached { name: "prueba.txt".into(), size: "1 KB".into(), bytes: 0, source };
+            let mut message = Outgoing {
+                to: backend.address.clone(),
+                subject: "termail: prueba de borrador (se borra sola)".into(),
+                body: "Primera versión.".into(),
+                attachments: vec![attached(Source::File(file.clone()))],
+                ..Default::default()
+            };
+            let first = backend.save_draft(&message).await.expect("guardar el borrador");
+            assert_ne!(first, 0, "no se encontró el uid del borrador");
+            println!("guardado: uid {first}");
+
+            // El adjunto está donde lo espera la interfaz: la parte 2.
+            let structure: Vec<_> = {
+                let mut c = backend.session().await.unwrap();
+                c.session.examine(&drafts).await.unwrap();
+                c.session.uid_fetch(first.to_string(), "(UID FLAGS BODYSTRUCTURE)").await.unwrap().try_collect().await.unwrap()
+            };
+            assert!(structure[0].flags().any(|f| f == Flag::Draft), "lleva la marca de borrador");
+            let atts = attachments_of(structure[0].bodystructure().unwrap());
+            assert_eq!(atts.iter().map(|a| (a.name.as_str(), a.part.clone())).collect::<Vec<_>>(), vec![("prueba.txt", vec![2])]);
+
+            // Retomarlo y guardarlo otra vez: el adjunto sale del borrador viejo, que se borra.
+            message.body = "Segunda versión.".into();
+            message.attachments = vec![attached(Source::Part { folder: Folder::Drafts, uid: first, part: vec![2] })];
+            message.replaces_draft = Some(first);
+            let second = backend.save_draft(&message).await.expect("sustituir el borrador");
+            assert!(second != 0 && second != first);
+            let exists = |uid: u32| {
+                let backend = &backend;
+                let drafts = drafts.clone();
+                async move {
+                    let mut c = backend.session().await.unwrap();
+                    c.session.examine(&drafts).await.unwrap();
+                    let f: Vec<_> = c.session.uid_fetch(uid.to_string(), "(UID)").await.unwrap().try_collect().await.unwrap();
+                    f.iter().any(|f| f.uid == Some(uid))
+                }
+            };
+            assert!(!exists(first).await, "el borrador viejo se borró");
+            println!("sustituido: uid {second}");
+
+            let mut c = backend.session().await.unwrap();
+            let (kind, bytes) = fetch_part(&mut c.session, &drafts, second, &[2]).await.expect("descargar el adjunto");
+            drop(c);
+            assert_eq!(kind, "text/plain");
+            assert_eq!(bytes, content, "el adjunto llegó intacto");
+
+            backend.delete_draft(second).await.expect("descartar");
+            assert!(!exists(second).await, "borrado del todo");
+            println!("descartado: ok");
+        });
+        let _ = std::fs::remove_file(file);
         rt.block_on(backend.close());
     }
 
