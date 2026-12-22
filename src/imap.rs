@@ -36,10 +36,10 @@ pub enum ConnectError {
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Network(e) => write!(f, "no se pudo conectar con el servidor: {e}"),
-            Self::BadPassword => f.write_str("el servidor rechazó el usuario o la contraseña"),
-            Self::NeedsAppPassword => f.write_str("el servidor pide una contraseña de aplicación, no la contraseña normal de la cuenta"),
-            Self::Server(e) => write!(f, "respuesta inesperada del servidor: {e}"),
+            Self::Network(e) => write!(f, "couldn't connect to the server: {e}"),
+            Self::BadPassword => f.write_str("the server rejected the username or password"),
+            Self::NeedsAppPassword => f.write_str("the server requires an app password, not your regular account password"),
+            Self::Server(e) => write!(f, "unexpected response from the server: {e}"),
         }
     }
 }
@@ -68,7 +68,7 @@ impl From<async_imap::error::Error> for ConnectError {
         match e {
             E::No(msg) => classify_rejection(&msg),
             E::Io(e) => Self::Network(e.to_string()),
-            E::ConnectionLost => Self::Network("la conexión se cortó".into()),
+            E::ConnectionLost => Self::Network("the connection was lost".into()),
             other => Self::Server(other.to_string()),
         }
     }
@@ -98,12 +98,12 @@ pub async fn connect(provider: &Provider) -> Result<Client<Stream>, ConnectError
         client
             .read_response()
             .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "el servidor cerró la conexión sin saludar"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the server closed the connection without a greeting"))?;
         Ok::<_, io::Error>(client)
     };
     match timeout(CONNECT_TIMEOUT, open).await {
         Ok(client) => Ok(client?),
-        Err(_) => Err(ConnectError::Network("se agotó el tiempo de espera".into())),
+        Err(_) => Err(ConnectError::Network("the connection timed out".into())),
     }
 }
 

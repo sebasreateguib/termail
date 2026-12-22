@@ -34,27 +34,27 @@ impl Folder {
 
     pub fn name(self) -> &'static str {
         match self {
-            Folder::Inbox => "Bandeja de entrada",
-            Folder::Screener => "Nuevos remitentes",
-            Folder::Starred => "Destacados",
-            Folder::Sent => "Enviados",
-            Folder::Drafts => "Borradores",
-            Folder::Archive => "Archivo",
+            Folder::Inbox => "Inbox",
+            Folder::Screener => "New senders",
+            Folder::Starred => "Starred",
+            Folder::Sent => "Sent",
+            Folder::Drafts => "Drafts",
+            Folder::Archive => "Archive",
             Folder::Spam => "Spam",
-            Folder::Trash => "Papelera",
+            Folder::Trash => "Trash",
         }
     }
 
     pub fn short(self) -> &'static str {
         match self {
-            Folder::Inbox => "Bandeja",
-            Folder::Screener => "Nuevos",
-            Folder::Starred => "Destacados",
-            Folder::Sent => "Enviados",
-            Folder::Drafts => "Borradores",
-            Folder::Archive => "Archivo",
+            Folder::Inbox => "Inbox",
+            Folder::Screener => "New",
+            Folder::Starred => "Starred",
+            Folder::Sent => "Sent",
+            Folder::Drafts => "Drafts",
+            Folder::Archive => "Archive",
             Folder::Spam => "Spam",
-            Folder::Trash => "Papelera",
+            Folder::Trash => "Trash",
         }
     }
 }
@@ -75,10 +75,10 @@ impl Tab {
 
     pub fn name(self) -> &'static str {
         match self {
-            Tab::Primary => "Principal",
-            Tab::Promotions => "Promociones",
+            Tab::Primary => "Primary",
+            Tab::Promotions => "Promotions",
             Tab::Social => "Social",
-            Tab::Updates => "Notificaciones",
+            Tab::Updates => "Updates",
         }
     }
 }
@@ -95,9 +95,9 @@ impl Label {
 
     pub fn name(self) -> &'static str {
         match self {
-            Label::Work => "Trabajo",
+            Label::Work => "Work",
             Label::Personal => "Personal",
-            Label::Bills => "Facturas",
+            Label::Bills => "Bills",
         }
     }
 
@@ -122,10 +122,10 @@ pub enum Group {
 impl Group {
     pub fn name(self) -> &'static str {
         match self {
-            Group::Today => "HOY",
-            Group::Yesterday => "AYER",
-            Group::ThisWeek => "ESTA SEMANA",
-            Group::Earlier => "ANTES",
+            Group::Today => "TODAY",
+            Group::Yesterday => "YESTERDAY",
+            Group::ThisWeek => "THIS WEEK",
+            Group::Earlier => "EARLIER",
         }
     }
 }

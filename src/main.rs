@@ -58,8 +58,8 @@ fn build_app(force_mock: bool) -> io::Result<App> {
                 let worker = worker::spawn(worker::Plan::default(), move || async move { imap_backend::ImapBackend::connect(&creds).await });
                 return Ok(App::connecting(account, worker));
             }
-            Ok(None) => eprintln!("No hay sesión iniciada: se muestran datos de prueba (usa `termail login`)."),
-            Err(e) => eprintln!("No se pudo leer el llavero ({e}): se muestran datos de prueba."),
+            Ok(None) => eprintln!("Not signed in: showing sample data (use `termail login`)."),
+            Err(e) => eprintln!("Couldn't read the keychain ({e}): showing sample data."),
         }
     }
     Ok(App::new(backend::load_blocking(&mock::MockBackend)?))

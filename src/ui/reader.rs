@@ -23,9 +23,9 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     let position = if visible.is_empty() {
         String::new()
     } else {
-        format!(" {} de {} ", app.list_idx + 1, visible.len())
+        format!(" {} of {} ", app.list_idx + 1, visible.len())
     };
-    let block = panel("Lectura", focused)
+    let block = panel("Reader", focused)
         .title_top(Line::from(Span::styled(position, Style::new().fg(MUTED))).right_aligned());
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
@@ -70,14 +70,14 @@ fn draw_empty(frame: &mut Frame, area: Rect) {
     let muted = Style::new().fg(MUTED);
     lines.extend([
         Line::raw(""),
-        Line::from(Span::styled("No hay ningún correo para mostrar", Style::new().fg(SUBTEXT))),
+        Line::from(Span::styled("There is no email to show", Style::new().fg(SUBTEXT))),
         Line::from(vec![
             Span::styled("h", key),
-            Span::styled(" elegir otra carpeta   ", muted),
+            Span::styled(" pick another folder   ", muted),
             Span::styled("/", key),
-            Span::styled(" buscar   ", muted),
+            Span::styled(" search   ", muted),
             Span::styled("c", key),
-            Span::styled(" redactar", muted),
+            Span::styled(" compose", muted),
         ]),
     ]);
     let h = (lines.len() as u16).min(area.height);
@@ -123,7 +123,7 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
     }
     out.push(Line::from(vec![
         Span::raw("      "),
-        Span::styled("para ", Style::new().fg(MUTED)),
+        Span::styled("to ", Style::new().fg(MUTED)),
         Span::styled(e.to.to_string(), Style::new().fg(SUBTEXT)),
     ]));
 
@@ -138,7 +138,7 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
             chips.push(Span::raw(" "));
         }
         if e.starred {
-            chips.push(Span::styled(" ★ destacado ", Style::new().fg(YELLOW).bg(blend(BG, YELLOW, 0.14))));
+            chips.push(Span::styled(" ★ starred ", Style::new().fg(YELLOW).bg(blend(BG, YELLOW, 0.14))));
         }
         out.push(Line::from(chips));
     }
@@ -159,16 +159,16 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
         out.push(pad(vec![]));
         out.push(pad(vec![
             Span::styled("  ◆ ", Style::new().fg(PEACH)),
-            Span::styled("Es la primera vez que ", Style::new().fg(TEXT)),
+            Span::styled("This is the first time ", Style::new().fg(TEXT)),
             Span::styled(e.addr.to_string(), Style::new().fg(PEACH).add_modifier(Modifier::BOLD)),
-            Span::styled(" te escribe", Style::new().fg(TEXT)),
+            Span::styled(" writes to you", Style::new().fg(TEXT)),
         ]));
         out.push(pad(vec![
             Span::raw("    "),
             Span::styled(" a ", Style::new().fg(BG).bg(GREEN).add_modifier(Modifier::BOLD)),
-            Span::styled(" aceptar     ", Style::new().fg(SUBTEXT)),
+            Span::styled(" accept     ", Style::new().fg(SUBTEXT)),
             Span::styled(" b ", Style::new().fg(BG).bg(RED).add_modifier(Modifier::BOLD)),
-            Span::styled(" bloquear", Style::new().fg(SUBTEXT)),
+            Span::styled(" block", Style::new().fg(SUBTEXT)),
         ]));
         out.push(pad(vec![]));
         out.push(blank());
@@ -229,7 +229,7 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
                 let caption = if *animated {
                     vec![
                         Span::styled("▶ ", Style::new().fg(GREEN)),
-                        Span::styled(format!("{name} · GIF animado"), Style::new().fg(MUTED)),
+                        Span::styled(format!("{name} · animated GIF"), Style::new().fg(MUTED)),
                     ]
                 } else {
                     vec![Span::styled(name.to_string(), Style::new().fg(MUTED))]
@@ -270,7 +270,7 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
                 out.push(blank());
             }
             Block::Links(urls) => {
-                out.push(Line::from(Span::styled("ENLACES", Style::new().fg(MUTED).add_modifier(Modifier::BOLD))));
+                out.push(Line::from(Span::styled("LINKS", Style::new().fg(MUTED).add_modifier(Modifier::BOLD))));
                 for (i, url) in urls.iter().enumerate() {
                     out.push(Line::from(vec![
                         Span::styled(format!("[{}] ", i + 1), Style::new().fg(MUTED)),
@@ -288,9 +288,9 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
     // ── Texto incompleto ────────────────────────────────────────────────
     if let Some(note) = note {
         let (text, color) = match note {
-            TextNote::Downloading => (format!("{} Descargando el texto completo…", SPINNER[(frame % 10) as usize]), ACCENT),
-            TextNote::Failed => ("✗ No se pudo descargar el texto completo.".to_string(), YELLOW),
-            TextNote::Partial(size) => (format!("… Texto de {}: solo se muestra el principio.", crate::mime::human_size(size as usize)), MUTED),
+            TextNote::Downloading => (format!("{} Downloading the full text…", SPINNER[(frame % 10) as usize]), ACCENT),
+            TextNote::Failed => ("✗ Couldn't download the full text.".to_string(), YELLOW),
+            TextNote::Partial(size) => (format!("… {} of text: only the beginning is shown.", crate::mime::human_size(size as usize)), MUTED),
         };
         out.push(Line::from(Span::styled(text, Style::new().fg(color).add_modifier(Modifier::ITALIC))));
         out.push(blank());
@@ -300,10 +300,10 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
     if !e.attachments.is_empty() {
         out.push(text::spread(
             vec![Span::styled(
-                format!("ADJUNTOS · {}", e.attachments.len()),
+                format!("ATTACHMENTS · {}", e.attachments.len()),
                 Style::new().fg(MUTED).add_modifier(Modifier::BOLD),
             )],
-            vec![Span::styled("o abrir   S guardar", Style::new().fg(MUTED))],
+            vec![Span::styled("o open   S save", Style::new().fg(MUTED))],
             w,
         ));
         for a in &e.attachments {

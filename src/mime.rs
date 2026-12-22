@@ -26,12 +26,12 @@ pub struct Headers {
 impl Headers {
     fn unreadable() -> Self {
         Self {
-            from_name: "(desconocido)".into(),
+            from_name: "(unknown)".into(),
             from_addr: String::new(),
             to_name: String::new(),
             to_addr: String::new(),
             to_all: String::new(),
-            subject: "(mensaje ilegible)".into(),
+            subject: "(unreadable message)".into(),
             sent_at: None,
             message_id: None,
             in_reply_to: None,
@@ -49,12 +49,12 @@ impl Headers {
         let (to_name, to_addr) = who(msg.to());
         let to_all = msg.to().map(|a| a.iter().filter_map(|a| a.address()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
         Self {
-            from_name: if from_name.is_empty() { "(desconocido)".into() } else { from_name },
+            from_name: if from_name.is_empty() { "(unknown)".into() } else { from_name },
             from_addr,
             to_name,
             to_addr,
             to_all,
-            subject: msg.subject().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("(sin asunto)").to_string(),
+            subject: msg.subject().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(),
             sent_at: msg.date().map(|d| d.to_timestamp()),
             message_id: msg.message_id().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string),
             in_reply_to: msg.in_reply_to().as_text().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string),
@@ -100,7 +100,7 @@ pub fn text_to_body(text: &str) -> (Vec<Block>, String) {
     let text = if looks_like_html(text) { html_to_text(text) } else { text.to_string() };
     let mut body = blocks(&text);
     if body.is_empty() {
-        body.push(Block::Text("(sin texto)".into()));
+        body.push(Block::Text("(no text)".into()));
     }
     (body, preview(&text))
 }
@@ -188,7 +188,7 @@ mod tests {
                 // Sin disposición: es adjunto solo si tiene nombre de archivo.
                 None => p.attachment_name().is_some(),
             })
-            .map(|p| Attachment { name: p.attachment_name().unwrap_or("adjunto").to_string(), size: human_size(p.len()), part: vec![] })
+            .map(|p| Attachment { name: p.attachment_name().unwrap_or("attachment").to_string(), size: human_size(p.len()), part: vec![] })
             .collect();
         Parsed { head: Headers::of(&msg), preview, body, attachments }
     }
@@ -229,7 +229,7 @@ mod tests {
     fn missing_name_falls_back_to_address_and_missing_subject_is_marked() {
         let p = parse(b"From: solo@ejemplo.com\r\n\r\nhola\r\n");
         assert_eq!(p.head.from_name, "solo@ejemplo.com");
-        assert_eq!(p.head.subject, "(sin asunto)");
+        assert_eq!(p.head.subject, "(no subject)");
     }
 
     #[test]

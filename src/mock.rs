@@ -445,12 +445,12 @@ impl MockBackend {
 
     fn check_message(message: &Outgoing) -> Result<()> {
         if message.to.contains(Self::BOUNCES) {
-            return Err(BackendError(format!("{}: la dirección no existe", Self::BOUNCES)));
+            return Err(BackendError(format!("{}: the address doesn't exist", Self::BOUNCES)));
         }
         for a in &message.attachments {
             match &a.source {
                 Source::File(path) => {
-                    std::fs::metadata(path).map_err(|e| BackendError(format!("no se pudo leer «{}»: {e}", path.display())))?;
+                    std::fs::metadata(path).map_err(|e| BackendError(format!("couldn't read “{}”: {e}", path.display())))?;
                 }
                 Source::Part { uid, .. } => Self::check(&[*uid])?,
             }
@@ -460,7 +460,7 @@ impl MockBackend {
 
     fn check(uids: &[u32]) -> Result<()> {
         match uids.iter().find(|&&u| u >= Self::MISSING_UID) {
-            Some(u) => Err(BackendError(format!("el mensaje {u} ya no existe en el servidor"))),
+            Some(u) => Err(BackendError(format!("message {u} no longer exists on the server"))),
             None => Ok(()),
         }
     }
@@ -481,7 +481,7 @@ impl MailBackend for MockBackend {
     }
 
     async fn full_text(&self, _folder: Folder, _uid: u32) -> Result<Text> {
-        Err(BackendError("los datos de prueba no tienen texto completo".into()))
+        Err(BackendError("sample data has no full text".into()))
     }
 
     async fn state(&self, folder: Folder, limit: u32, _known: &[u32]) -> Result<FolderState> {

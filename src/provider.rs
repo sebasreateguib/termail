@@ -18,10 +18,10 @@ pub const GMAIL: Provider = Provider {
     imap_port: 993,
     smtp_host: "smtp.gmail.com",
     smtp_port: 465,
-    password_help: "Gmail no acepta tu contraseña normal. Necesitas una contraseña de aplicación:\n\
-                    \x20 1. Activa la verificación en dos pasos en tu cuenta de Google.\n\
-                    \x20 2. Créala en https://myaccount.google.com/apppasswords\n\
-                    \x20 3. Pega aquí las 16 letras (con o sin espacios).",
+    password_help: "Gmail doesn't accept your regular password. You need an app password:\n\
+                    \x20 1. Turn on 2-Step Verification in your Google account.\n\
+                    \x20 2. Create one at https://myaccount.google.com/apppasswords\n\
+                    \x20 3. Paste the 16 letters here (with or without spaces).",
 };
 
 /// Qué proveedor corresponde a una dirección, según su dominio.

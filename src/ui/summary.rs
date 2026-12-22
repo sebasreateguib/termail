@@ -18,7 +18,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(BORDER))
-        .title(Line::from(Span::styled(" Resumen ", Style::new().fg(SUBTEXT))))
+        .title(Line::from(Span::styled(" Summary ", Style::new().fg(SUBTEXT))))
         .title_top(Line::from(Span::styled(format!(" {} ", dates::today(&app.now)), Style::new().fg(MUTED))).right_aligned())
         .padding(Padding::horizontal(1))
         .style(Style::new().bg(BG));
@@ -33,10 +33,10 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let sent = app.sent_today();
 
     let groups: Vec<Vec<Span>> = [
-        (unread, "sin leer", PEACH),
-        (screener, "nuevos", PEACH),
-        (today, "hoy", ACCENT),
-        (sent, "enviados", GREEN),
+        (unread, "unread", PEACH),
+        (screener, "new", PEACH),
+        (today, "today", ACCENT),
+        (sent, "sent", GREEN),
     ]
     .iter()
     .map(|&(n, label, color)| {
@@ -76,8 +76,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let chart_w = days.len() * (bar_w + 1);
     if w >= chart_w + 22 {
         let total: u32 = days.iter().sum();
-        top.push(Span::styled("  ACTIVIDAD", Style::new().fg(MUTED).add_modifier(Modifier::BOLD)));
-        bottom.push(Span::styled(format!("  {total} correos · 14 días"), Style::new().fg(MUTED)));
+        top.push(Span::styled("  ACTIVITY", Style::new().fg(MUTED).add_modifier(Modifier::BOLD)));
+        bottom.push(Span::styled(format!("  {total} emails · 14 days"), Style::new().fg(MUTED)));
     }
 
     let lines = vec![

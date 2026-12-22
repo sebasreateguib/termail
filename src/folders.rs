@@ -10,8 +10,8 @@ use crate::login::fail;
 pub fn run() -> io::Result<()> {
     let creds = match credentials::load_default() {
         Ok(Some(c)) => c,
-        Ok(None) => fail("no hay sesión iniciada: usa `termail login`"),
-        Err(e) => fail(format!("no se pudo leer el llavero: {e}")),
+        Ok(None) => fail("not signed in: use `termail login`"),
+        Err(e) => fail(format!("couldn't read the keychain: {e}")),
     };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async {
@@ -19,7 +19,7 @@ pub fn run() -> io::Result<()> {
             Ok(b) => b,
             Err(e) => fail(e),
         };
-        println!("Carpetas de {}:\n", creds.address);
+        println!("Folders of {}:\n", creds.address);
         for r in backend.remotes() {
             let count = match backend.message_count(&r.name).await {
                 Ok(n) => n.to_string(),
@@ -27,8 +27,8 @@ pub fn run() -> io::Result<()> {
             };
             let mapped = match r.folder {
                 Some(f) => f.name(),
-                None if backend.all_mail() == Some(r.name.as_str()) => "(no se carga; al archivar, los correos van aquí)",
-                None => "(no se carga)",
+                None if backend.all_mail() == Some(r.name.as_str()) => "(not loaded; archived emails go here)",
+                None => "(not loaded)",
             };
             println!("  {:<34} {:>7}   →  {mapped}", r.name, count);
         }

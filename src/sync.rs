@@ -59,7 +59,7 @@ impl Sync {
     }
 
     fn connecting() -> Self {
-        Self { phase: Phase::Loading, status: "Conectando…".into(), first_chunk: false, synced_at: None, ..Self::demo() }
+        Self { phase: Phase::Loading, status: "Connecting…".into(), first_chunk: false, synced_at: None, ..Self::demo() }
     }
 
     pub fn is_loading(&self) -> bool {
@@ -140,10 +140,10 @@ impl crate::app::App {
         // Empieza rápido y frena al final, como una descarga real.
         let p = 1.0 - (1.0 - progress).powi(3);
         let (phase, done) = match p {
-            p if p < 0.25 => ("Conectando con imap.ejemplo.com…", false),
-            p if p < 0.75 => ("Descargando correos nuevos…", false),
-            p if p < 0.999 => ("Preparando la búsqueda…", false),
-            _ => ("Todo listo", true),
+            p if p < 0.25 => ("Connecting to imap.ejemplo.com…", false),
+            p if p < 0.75 => ("Downloading new emails…", false),
+            p if p < 0.999 => ("Preparing search…", false),
+            _ => ("All set", true),
         };
         Some(SplashView { bar: p, count: (p * self.total_mails as f32).round() as u32, total: self.total_mails, phase: phase.into(), done })
     }
@@ -196,12 +196,12 @@ impl crate::app::App {
                 self.sync.synced_at = Some(Instant::now());
                 self.sync.trouble = None;
                 if std::mem::take(&mut self.sync.refreshing) {
-                    self.toast("Todo al día", ToastKind::Success);
+                    self.toast("Up to date", ToastKind::Success);
                 }
             }
             Event::SyncFailed(message) => {
                 if std::mem::take(&mut self.sync.refreshing) {
-                    self.toast(format!("No se pudo actualizar: {message}"), ToastKind::Warning);
+                    self.toast(format!("Couldn't refresh: {message}"), ToastKind::Warning);
                 }
                 self.sync.trouble = Some(message);
             }
@@ -209,11 +209,11 @@ impl crate::app::App {
             Event::Changed { id, result } => self.apply_changed(id, result),
             Event::Failed(message) => {
                 self.fail_pending(&message);
-                self.toast(format!("Sin conexión: {message}"), ToastKind::Warning);
+                self.toast(format!("Offline: {message}"), ToastKind::Warning);
                 self.sync.phase = Phase::Failed(message);
             }
             // El hilo terminó: lo que quedara pendiente ya no lo va a hacer nadie.
-            Event::Closed => self.fail_pending("se cerró la conexión con el servidor"),
+            Event::Closed => self.fail_pending("the connection to the server was closed"),
         }
     }
 
@@ -269,14 +269,14 @@ impl crate::app::App {
         // Si se estaba leyendo uno que ya no está, no se cambia por otro sin decirlo.
         if self.focus == Focus::Reader && self.current().map(|e| e.id) != selected {
             self.focus = Focus::List;
-            self.toast("El correo que leías ya no está aquí: cambió fuera de termail", ToastKind::Info);
+            self.toast("The email you were reading is no longer here: it changed outside termail", ToastKind::Info);
         }
     }
 
     /// Pide mirar ya qué cambió en el servidor.
     pub(crate) fn refresh(&mut self) {
         let Some(worker) = &self.worker else {
-            self.toast("Son datos de prueba: no hay nada que actualizar", ToastKind::Info);
+            self.toast("This is sample data: there is nothing to refresh", ToastKind::Info);
             return;
         };
         // Mientras carga, ya está trayendo lo último.
@@ -286,7 +286,7 @@ impl crate::app::App {
         if worker.request(Request::Refresh) {
             self.sync.refreshing = true;
         } else {
-            self.toast("No hay conexión con el servidor: cierra termail y ábrelo otra vez", ToastKind::Warning);
+            self.toast("No connection to the server: close termail and open it again", ToastKind::Warning);
         }
     }
 
@@ -314,7 +314,7 @@ impl crate::app::App {
             }
             Err(message) => {
                 self.fulltext.failed.insert((folder, uid));
-                self.toast(format!("No se pudo descargar el texto completo: {message}"), ToastKind::Warning);
+                self.toast(format!("Couldn't download the full text: {message}"), ToastKind::Warning);
             }
         }
     }
@@ -336,10 +336,10 @@ impl crate::app::App {
 /// "hace 1 min", "hace 3 h"… para la cabecera.
 pub fn ago(at: Option<Instant>) -> String {
     match at.map_or(0, |t| t.elapsed().as_secs()) {
-        0..=9 => "ahora mismo".to_string(),
-        s @ 10..=59 => format!("hace {s} s"),
-        s @ 60..=3599 => format!("hace {} min", s / 60),
-        s => format!("hace {} h", s / 3600),
+        0..=9 => "just now".to_string(),
+        s @ 10..=59 => format!("{s}s ago"),
+        s @ 60..=3599 => format!("{} min ago", s / 60),
+        s => format!("{} h ago", s / 3600),
     }
 }
 
@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(app.text_note(app.current().unwrap()), Some(TextNote::Downloading));
         // El mock no tiene texto completo: el error llega y se muestra.
         tick_until(&mut app, |a| a.text_note(a.current().unwrap()) == Some(TextNote::Failed));
-        assert!(app.toast.as_ref().is_some_and(|t| t.message.contains("texto completo")));
+        assert!(app.toast.as_ref().is_some_and(|t| t.message.contains("full text")));
         // Un correo completo no avisa de nada.
         assert_eq!(app.text_note(&email(1, Folder::Inbox, 1)), None);
         app.shutdown();
@@ -803,16 +803,16 @@ mod tests {
         press(&mut app, KeyCode::Char('/'));
         app.apply_folder(Folder::Inbox, &[], &HashSet::from([5]));
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.toast.as_ref().unwrap().message, "Ese correo ya no está");
+        assert_eq!(app.toast.as_ref().unwrap().message, "That email is no longer there");
     }
 
     #[test]
     fn relative_times() {
-        assert_eq!(ago(None), "ahora mismo");
+        assert_eq!(ago(None), "just now");
         let at = |s: u64| Instant::now().checked_sub(Duration::from_secs(s));
-        assert_eq!(ago(at(30)), "hace 30 s");
-        assert_eq!(ago(at(61)), "hace 1 min");
-        assert_eq!(ago(at(3 * 60 + 5)), "hace 3 min");
-        assert_eq!(ago(at(2 * 3600 + 10)), "hace 2 h");
+        assert_eq!(ago(at(30)), "30s ago");
+        assert_eq!(ago(at(61)), "1 min ago");
+        assert_eq!(ago(at(3 * 60 + 5)), "3 min ago");
+        assert_eq!(ago(at(2 * 3600 + 10)), "2 h ago");
     }
 }

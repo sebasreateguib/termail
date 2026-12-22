@@ -1,14 +1,14 @@
-//! Fechas para mostrar: de un instante (`Timestamp`) a "10:42", "ayer",
-//! "lunes 30 nov, 16:45"… en español y en la zona horaria de `now`.
+//! Fechas para mostrar: de un instante (`Timestamp`) a "10:42", "yesterday",
+//! "Monday, Nov 30, 16:45"… en inglés y en la zona horaria de `now`.
 
 use jiff::civil::Date;
 use jiff::{Timestamp, ZonedDateTime};
 
 use crate::model::Group;
 
-const WEEKDAYS: [&str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
-const WEEKDAYS_SHORT: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
-const MONTHS: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const WEEKDAYS_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 fn local(at: Timestamp, now: &ZonedDateTime) -> ZonedDateTime {
     at.to_zoned_datetime(now.time_zone().clone())
@@ -37,41 +37,41 @@ pub fn group(at: Timestamp, now: &ZonedDateTime) -> Group {
     }
 }
 
-/// Etiqueta corta de la lista: "10:42", "ayer", "lun", "3 dic" o "dic 25".
+/// Etiqueta corta de la lista: "10:42", "yesterday", "Mon", "Dec 3" o "Dec 2025".
 pub fn short(at: Timestamp, now: &ZonedDateTime) -> String {
     let t = local(at, now);
     match group(at, now) {
         Group::Today => format!("{:02}:{:02}", t.hour(), t.minute()),
-        Group::Yesterday => "ayer".to_string(),
+        Group::Yesterday => "yesterday".to_string(),
         Group::ThisWeek => weekday_name(t.date(), &WEEKDAYS_SHORT).to_string(),
-        Group::Earlier if t.year() == now.year() => format!("{} {}", t.day(), month_name(t.date())),
-        Group::Earlier => format!("{} {:02}", month_name(t.date()), t.year().rem_euclid(100)),
+        Group::Earlier if t.year() == now.year() => format!("{} {}", month_name(t.date()), t.day()),
+        Group::Earlier => format!("{} {}", month_name(t.date()), t.year()),
     }
 }
 
-/// Fecha completa del lector: "hoy, 10:42", "ayer, 21:08", "lunes 30 nov, 16:45".
+/// Fecha completa del lector: "today, 10:42", "yesterday, 21:08", "Monday, Nov 30, 16:45".
 pub fn long(at: Timestamp, now: &ZonedDateTime) -> String {
     let t = local(at, now);
     let hm = format!("{:02}:{:02}", t.hour(), t.minute());
     match group(at, now) {
-        Group::Today => format!("hoy, {hm}"),
-        Group::Yesterday => format!("ayer, {hm}"),
+        Group::Today => format!("today, {hm}"),
+        Group::Yesterday => format!("yesterday, {hm}"),
         _ => {
             let year = if t.year() == now.year() { String::new() } else { format!(" {}", t.year()) };
-            format!("{} {} {}{year}, {hm}", weekday_name(t.date(), &WEEKDAYS), t.day(), month_name(t.date()))
+            format!("{}, {} {}{year}, {hm}", weekday_name(t.date(), &WEEKDAYS), month_name(t.date()), t.day())
         }
     }
 }
 
-/// Fecha absoluta, para el encabezado de un correo reenviado: "jueves 10 dic 2026, 10:42".
+/// Fecha absoluta, para el encabezado de un correo reenviado: "Thursday, Dec 10 2026, 10:42".
 pub fn full(at: Timestamp, now: &ZonedDateTime) -> String {
     let t = local(at, now);
-    format!("{} {} {} {}, {:02}:{:02}", weekday_name(t.date(), &WEEKDAYS), t.day(), month_name(t.date()), t.year(), t.hour(), t.minute())
+    format!("{}, {} {} {}, {:02}:{:02}", weekday_name(t.date(), &WEEKDAYS), month_name(t.date()), t.day(), t.year(), t.hour(), t.minute())
 }
 
-/// El día de hoy, para el título del resumen: "lunes 7 dic".
+/// El día de hoy, para el título del resumen: "Monday, Dec 7".
 pub fn today(now: &ZonedDateTime) -> String {
-    format!("{} {} {}", weekday_name(now.date(), &WEEKDAYS), now.day(), month_name(now.date()))
+    format!("{}, {} {}", weekday_name(now.date(), &WEEKDAYS), month_name(now.date()), now.day())
 }
 
 /// Cuántos días atrás cae `at` (0 = hoy). Para la gráfica de actividad.
@@ -112,25 +112,25 @@ mod tests {
         let n = now();
         assert_eq!(short(at(2026, 12, 7, 10, 42), &n), "10:42");
         assert_eq!(short(at(2026, 12, 7, 7, 5), &n), "07:05");
-        assert_eq!(short(at(2026, 12, 6, 21, 8), &n), "ayer");
-        assert_eq!(short(at(2026, 12, 4, 16, 45), &n), "vie");
-        assert_eq!(short(at(2026, 11, 26, 10, 20), &n), "26 nov");
-        assert_eq!(short(at(2025, 12, 24, 10, 20), &n), "dic 25");
+        assert_eq!(short(at(2026, 12, 6, 21, 8), &n), "yesterday");
+        assert_eq!(short(at(2026, 12, 4, 16, 45), &n), "Fri");
+        assert_eq!(short(at(2026, 11, 26, 10, 20), &n), "Nov 26");
+        assert_eq!(short(at(2025, 12, 24, 10, 20), &n), "Dec 2025");
     }
 
     #[test]
     fn long_labels() {
         let n = now();
-        assert_eq!(long(at(2026, 12, 7, 10, 42), &n), "hoy, 10:42");
-        assert_eq!(long(at(2026, 12, 6, 21, 8), &n), "ayer, 21:08");
-        assert_eq!(long(at(2026, 12, 4, 16, 45), &n), "viernes 4 dic, 16:45");
-        assert_eq!(long(at(2025, 3, 3, 9, 0), &n), "lunes 3 mar 2025, 09:00");
+        assert_eq!(long(at(2026, 12, 7, 10, 42), &n), "today, 10:42");
+        assert_eq!(long(at(2026, 12, 6, 21, 8), &n), "yesterday, 21:08");
+        assert_eq!(long(at(2026, 12, 4, 16, 45), &n), "Friday, Dec 4, 16:45");
+        assert_eq!(long(at(2025, 3, 3, 9, 0), &n), "Monday, Mar 3 2025, 09:00");
     }
 
     #[test]
     fn today_title_and_day_offsets() {
         let n = now();
-        assert_eq!(today(&n), "lunes 7 dic");
+        assert_eq!(today(&n), "Monday, Dec 7");
         assert_eq!(day_offset(at(2026, 12, 7, 1, 0), &n), 0);
         assert_eq!(day_offset(at(2026, 11, 24, 1, 0), &n), 13);
     }
@@ -140,6 +140,6 @@ mod tests {
         // 03:00 UTC del día 7 son las 22:00 del día 6 en UTC-5.
         let utc_3am = Timestamp::from_second(date(2026, 12, 7).at(3, 0, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).unwrap().timestamp().as_second()).unwrap();
         assert_eq!(group(utc_3am, &now()), Group::Yesterday);
-        assert_eq!(short(utc_3am, &now()), "ayer");
+        assert_eq!(short(utc_3am, &now()), "yesterday");
     }
 }

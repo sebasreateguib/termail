@@ -42,7 +42,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     let unread = visible.iter().filter(|&&i| app.emails[i].unread).count();
 
     let counter = if unread > 0 {
-        format!(" {} · {} sin leer ", visible.len(), unread)
+        format!(" {} · {} unread ", visible.len(), unread)
     } else {
         format!(" {} ", visible.len())
     };
@@ -54,12 +54,12 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     // Explicación del filtro de remitentes nuevos.
     if view == SidebarItem::Folder(Folder::Screener) && inner.height > 6 {
         let note = [
-            Line::from(Span::styled("Primera vez que te escriben.", Style::new().fg(SUBTEXT))),
+            Line::from(Span::styled("First time they write to you.", Style::new().fg(SUBTEXT))),
             Line::from(vec![
                 Span::styled("a", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Span::styled(" aceptar   ", Style::new().fg(MUTED)),
+                Span::styled(" accept   ", Style::new().fg(MUTED)),
                 Span::styled("b", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Span::styled(" bloquear para siempre", Style::new().fg(MUTED)),
+                Span::styled(" block forever", Style::new().fg(MUTED)),
             ]),
             Line::from(Span::styled("─".repeat(inner.width as usize), Style::new().fg(BORDER))),
         ];
@@ -171,7 +171,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
                     Style::new().fg(SUBTEXT)
                 };
                 let who = if e.folder == Folder::Sent || e.folder == Folder::Drafts {
-                    format!("Para: {}", e.from)
+                    format!("To: {}", e.from)
                 } else {
                     e.from.to_string()
                 };
@@ -207,11 +207,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn draw_empty(frame: &mut Frame, area: Rect, view: SidebarItem, loading: Option<&str>) {
     let (title, subtitle) = match view {
-        _ if loading.is_some() => ("Cargando…", "Descargando tus correos"),
-        SidebarItem::Folder(Folder::Screener) => ("Nadie nuevo por aquí", "Los remitentes nuevos aparecerán aquí"),
-        SidebarItem::Tab(Tab::Primary) => ("Bandeja vacía", "Todo al día. Disfruta el momento."),
-        SidebarItem::Tab(_) => ("Nada por aquí", "Esta pestaña está vacía"),
-        _ => ("Nada por aquí", "Esta carpeta está vacía"),
+        _ if loading.is_some() => ("Loading…", "Downloading your emails"),
+        SidebarItem::Folder(Folder::Screener) => ("Nobody new here", "New senders will show up here"),
+        SidebarItem::Tab(Tab::Primary) => ("Inbox empty", "All caught up. Enjoy the moment."),
+        SidebarItem::Tab(_) => ("Nothing here", "This tab is empty"),
+        _ => ("Nothing here", "This folder is empty"),
     };
     let lines = vec![
         match loading {

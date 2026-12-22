@@ -27,7 +27,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, view: &SplashView) {
         vec![]
     };
 
-    let phase = if view.done && app.worker.is_some() { "Todo listo" } else { view.phase.as_str() };
+    let phase = if view.done && app.worker.is_some() { "All set" } else { view.phase.as_str() };
     let status_icon = if view.done {
         Span::styled("✓ ", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))
     } else {
@@ -45,7 +45,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, view: &SplashView) {
     lines.extend([
         Line::raw(""),
         Line::from(Span::styled(
-            "tu correo, a la velocidad del teclado",
+            "your email, at the speed of your keyboard",
             Style::new().fg(SUBTEXT).add_modifier(Modifier::ITALIC),
         )),
         Line::raw(""),
@@ -55,7 +55,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, view: &SplashView) {
         Line::from(bar),
         Line::from(vec![
             Span::styled(text::thousands(view.count), Style::new().fg(TEXT)),
-            Span::styled(format!(" / {} correos · {}", text::thousands(view.total), app.account.address), Style::new().fg(MUTED)),
+            Span::styled(format!(" / {} emails · {}", text::thousands(view.total), app.account.address), Style::new().fg(MUTED)),
         ]),
     ]);
 
@@ -70,7 +70,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, view: &SplashView) {
     if area.height >= 6 {
         let footer = Line::from(vec![
             Span::styled(concat!("v", env!("CARGO_PKG_VERSION")), Style::new().fg(MUTED)),
-            Span::styled(" · cualquier tecla para continuar", Style::new().fg(BORDER)),
+            Span::styled(" · press any key to continue", Style::new().fg(BORDER)),
         ])
         .alignment(Alignment::Center);
         frame.render_widget(footer, Rect::new(area.x, area.bottom() - 2, area.width, 1));

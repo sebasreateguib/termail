@@ -30,7 +30,7 @@ fn typing(app: &mut App, s: &str) {
 }
 
 fn setup(scene: &str) -> App {
-    let mailbox = crate::backend::load_blocking(&crate::mock::MockBackend).expect("datos de prueba");
+    let mailbox = crate::backend::load_blocking(&crate::mock::MockBackend).expect("sample data");
     let mut app = App::new(mailbox);
     app.splash = None;
     match scene {
@@ -113,7 +113,7 @@ fn setup(scene: &str) -> App {
         "connecting" => {
             let worker = crate::worker::spawn::<crate::mock::MockBackend, _, _>(crate::worker::Plan::default(), std::future::pending);
             app = App::connecting(app.account.clone(), worker);
-            app.sync.status = "Descargando Bandeja de entrada…".into();
+            app.sync.status = "Downloading Inbox…".into();
             app.sync.inbox_loaded = 50;
             app.sync.inbox_target = 200;
             app.splash = Instant::now().checked_sub(Duration::from_millis(1300));
@@ -121,9 +121,9 @@ fn setup(scene: &str) -> App {
         // La interfaz ya usable mientras sigue descargando el resto.
         "syncing" => {
             app.sync.phase = crate::sync::Phase::Loading;
-            app.sync.status = "Descargando Enviados…".into();
+            app.sync.status = "Downloading Sent…".into();
         }
-        "offline" => app.sync.phase = crate::sync::Phase::Failed("no se pudo conectar con imap.gmail.com".into()),
+        "offline" => app.sync.phase = crate::sync::Phase::Failed("couldn't connect to imap.gmail.com".into()),
         _ => {}
     }
     app.frame = 24;
@@ -138,7 +138,7 @@ fn color(c: Color) -> String {
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
-    let usage = || io::Error::other(format!("uso: --snapshot <{}> <ancho> <alto> <salida.json>", SCENES.join("|")));
+    let usage = || io::Error::other(format!("usage: --snapshot <{}> <width> <height> <output.json>", SCENES.join("|")));
     let [scene, w, h, out] = args else { return Err(usage()) };
     let w: u16 = w.parse().map_err(|_| usage())?;
     let h: u16 = h.parse().map_err(|_| usage())?;

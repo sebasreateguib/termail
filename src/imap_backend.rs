@@ -146,7 +146,7 @@ fn attachment_of(common: &BodyContentCommon<'_>, other: &BodyContentSinglePart<'
         ContentEncoding::Base64 => other.octets as usize / 4 * 3,
         _ => other.octets as usize,
     };
-    Some(Attachment { name: mime::decode_mime_words(&name.unwrap_or_else(|| "adjunto".into())), size: mime::human_size(bytes), part })
+    Some(Attachment { name: mime::decode_mime_words(&name.unwrap_or_else(|| "attachment".into())), size: mime::human_size(bytes), part })
 }
 
 /// `1,2,3,7,9,10` → `1:3,7,9:10`. Los comandos IMAP largos pueden rechazarse.
@@ -200,7 +200,7 @@ pub struct ImapBackend {
 
 impl ImapBackend {
     pub async fn connect(creds: &Credentials) -> Result<Self> {
-        let provider = provider::detect(&creds.address).ok_or_else(|| BackendError(format!("{}: proveedor no soportado", creds.address)))?;
+        let provider = provider::detect(&creds.address).ok_or_else(|| BackendError(format!("{}: unsupported provider", creds.address)))?;
         let mut session = imap::login(provider, &creds.address, &creds.password).await.map_err(be)?;
         let (remotes, all_mail) = discover(&mut session).await?;
         Ok(Self {
@@ -241,7 +241,7 @@ impl ImapBackend {
     async fn query<T>(&self, limit: Duration, f: impl AsyncFnOnce(&mut ImapSession) -> Result<T>) -> Result<T> {
         let mut conn = self.session().await?;
         conn.broken = true;
-        let out = timeout(limit, f(&mut conn.session)).await.map_err(|_| BackendError("el servidor no responde".into()))??;
+        let out = timeout(limit, f(&mut conn.session)).await.map_err(|_| BackendError("the server isn't responding".into()))??;
         conn.broken = false;
         conn.used = Instant::now();
         Ok(out)
@@ -262,12 +262,12 @@ impl ImapBackend {
         for a in &m.attachments {
             let (content_type, data) = match &a.source {
                 Source::File(path) => {
-                    let data = tokio::fs::read(path).await.map_err(|e| BackendError(format!("no se pudo leer «{}»: {e}", path.display())))?;
+                    let data = tokio::fs::read(path).await.map_err(|e| BackendError(format!("couldn't read “{}”: {e}", path.display())))?;
                     (smtp::content_type_of(&a.name), data)
                 }
                 Source::Part { folder, uid, part } => {
                     let (Some(session), true) = (session.as_deref_mut(), *uid != 0 && !part.is_empty()) else {
-                        return Err(BackendError(format!("«{}» no está en el servidor", a.name)));
+                        return Err(BackendError(format!("“{}” isn't on the server", a.name)));
                     };
                     fetch_part(session, self.location_of(*folder)?, *uid, part).await?
                 }
@@ -275,7 +275,7 @@ impl ImapBackend {
             out.push(Payload { name: a.name.clone(), content_type, data });
         }
         if out.iter().map(|p| p.data.len() as u64).sum::<u64>() > smtp::MAX_ATTACHMENTS {
-            return Err(BackendError("los adjuntos pasan de 25 MB".into()));
+            return Err(BackendError("the attachments are over 25 MB".into()));
         }
         Ok(out)
     }
@@ -292,14 +292,14 @@ impl ImapBackend {
             Folder::Archive => self.remote_of(folder).or(self.all_mail.as_deref()),
             _ => self.remote_of(folder),
         };
-        found.ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))
+        found.ok_or_else(|| BackendError(format!("{} doesn't exist in this account", folder.name())))
     }
 }
 
 async fn login(provider: &Provider, address: &str, password: &str) -> Result<ImapSession> {
     timeout(LOGIN_TIMEOUT, imap::login(provider, address, password))
         .await
-        .map_err(|_| BackendError("el servidor no responde".into()))?
+        .map_err(|_| BackendError("the server isn't responding".into()))?
         .map_err(be)
 }
 
@@ -381,7 +381,7 @@ fn move_plan(from: &str, to: &str, to_folder: Folder, all_mail: Option<&str>) ->
     if from == to {
         MovePlan::Nothing
     } else if Some(from) == all_mail && !matches!(to_folder, Folder::Trash | Folder::Spam) {
-        MovePlan::Refuse("un correo archivado solo se puede mover a la papelera o a spam")
+        MovePlan::Refuse("an archived email can only be moved to trash or spam")
     } else {
         MovePlan::Move
     }
@@ -402,7 +402,7 @@ fn copyuid_pairs(src: &[UidSetMember], dst: &[UidSetMember]) -> Vec<(u32, u32)> 
 /// Un nombre de carpeta entre comillas, como lo espera un comando IMAP.
 fn quoted(name: &str) -> Result<String> {
     if name.contains(['\r', '\n']) {
-        return Err(BackendError(format!("nombre de carpeta no válido: {name:?}")));
+        return Err(BackendError(format!("invalid folder name: {name:?}")));
     }
     Ok(format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
 }
@@ -418,7 +418,7 @@ async fn uid_move(session: &mut ImapSession, uids: &str, target: &str) -> Result
     let tag = session.run_command(format!("UID MOVE {uids} {}", quoted(target)?)).await.map_err(be)?;
     let mut pairs = Vec::new();
     loop {
-        let response = session.read_response().await.map_err(be)?.ok_or_else(|| BackendError("la conexión se cortó".into()))?;
+        let response = session.read_response().await.map_err(be)?.ok_or_else(|| BackendError("the connection was lost".into()))?;
         let (status, outcome, done) = match response.parsed() {
             Response::Done { tag: t, status, outcome } if *t == tag => (status, outcome, true),
             Response::Data { status, outcome } => (status, outcome, false),
@@ -433,7 +433,7 @@ async fn uid_move(session: &mut ImapSession, uids: &str, target: &str) -> Result
         if done {
             return match status {
                 Status::Ok => Ok(pairs),
-                _ => Err(BackendError(format!("el servidor no movió el correo: {}", outcome.information.as_deref().unwrap_or("sin motivo")))),
+                _ => Err(BackendError(format!("the server didn't move the email: {}", outcome.information.as_deref().unwrap_or("no reason given")))),
             };
         }
     }
@@ -441,7 +441,7 @@ async fn uid_move(session: &mut ImapSession, uids: &str, target: &str) -> Result
 
 /// Descarga una parte de un mensaje (un adjunto) ya decodificada, con su tipo.
 async fn fetch_part(session: &mut ImapSession, remote: &str, uid: u32, part: &[u32]) -> Result<(String, Vec<u8>)> {
-    let gone = || BackendError("un adjunto ya no está en el servidor (¿se borró el mensaje original?)".into());
+    let gone = || BackendError("an attachment is no longer on the server (was the original message deleted?)".into());
     session.examine(remote).await.map_err(be)?;
     let structure: Vec<_> = session.uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)").await.map_err(be)?.try_collect().await.map_err(be)?;
     let (content_type, encoding) = structure.first().and_then(|f| f.bodystructure()).and_then(|s| part_at(s, part)).and_then(part_kind).ok_or_else(gone)?;
@@ -449,7 +449,7 @@ async fn fetch_part(session: &mut ImapSession, remote: &str, uid: u32, part: &[u
     let fetched: Vec<_> = session.uid_fetch(uid.to_string(), format!("(UID BODY.PEEK[{section}])")).await.map_err(be)?.try_collect().await.map_err(be)?;
     let wanted = SectionPath::Part(part.to_vec(), None);
     let bytes = fetched.iter().find_map(|f| f.section(&wanted)).ok_or_else(gone)?;
-    let data = mime::decode_part(bytes, encoding).ok_or_else(|| BackendError("un adjunto del servidor no se pudo decodificar".into()))?;
+    let data = mime::decode_part(bytes, encoding).ok_or_else(|| BackendError("an attachment from the server couldn't be decoded".into()))?;
     Ok((content_type, data))
 }
 
@@ -588,7 +588,7 @@ async fn fetch_state(session: &mut ImapSession, remote: &str, folder: Folder, li
         read(&fetched, &mut found);
         if found.is_empty() {
             // Creérselo borraría la carpeta entera de la pantalla.
-            return Err(BackendError("el servidor no devolvió los mensajes de la carpeta".into()));
+            return Err(BackendError("the server didn't return the messages in the folder".into()));
         }
     }
 
@@ -691,7 +691,7 @@ async fn with_texts(session: &mut ImapSession, fetched: &[Fetch], folder: Folder
                 id: 0,
                 folder,
                 uid: item.uid,
-                from: if from.is_empty() { "(sin destinatario)".into() } else { from },
+                from: if from.is_empty() { "(no recipient)".into() } else { from },
                 addr,
                 // Un borrador puede no tener destinatario todavía: se deja vacío.
                 to: if h.to_all.is_empty() && folder != Folder::Drafts { account.to_string() } else { h.to_all },
@@ -755,7 +755,7 @@ impl MailBackend for ImapBackend {
     }
 
     async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text> {
-        let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))?;
+        let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} doesn't exist in this account", folder.name())))?;
         let mut c = self.session().await?;
         let session = &mut c.session;
         session.examine(remote).await.map_err(be)?;
@@ -765,7 +765,7 @@ impl MailBackend for ImapBackend {
             .first()
             .and_then(|f| f.bodystructure())
             .and_then(pick_text_part)
-            .ok_or_else(|| BackendError("el mensaje no tiene parte de texto".into()))?;
+            .ok_or_else(|| BackendError("the message has no text part".into()))?;
 
         let section = part.path.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
         let query = format!("(UID BODY.PEEK[{section}]<0.{FULL_TEXT_CAP}>)");
@@ -774,7 +774,7 @@ impl MailBackend for ImapBackend {
         let bytes = fetched
             .iter()
             .find_map(|f| f.section(&wanted))
-            .ok_or_else(|| BackendError("el servidor no devolvió el texto (¿se borró el mensaje?)".into()))?;
+            .ok_or_else(|| BackendError("the server didn't return the text (was the message deleted?)".into()))?;
         let (body, preview) = mime::text_to_body(&mime::decode_text_part(bytes, part.html, part.charset.as_deref(), part.encoding));
         Ok(Text { body, preview })
     }
@@ -1114,7 +1114,7 @@ mod tests {
                         loop {
                             assert!(t0.elapsed() < Duration::from_secs(60), "el texto completo no llegó");
                             if let Some(Event::FullText { result, .. }) = w.events().into_iter().find(|e| matches!(e, Event::FullText { .. })) {
-                                let text = result.expect("texto completo");
+                                let text = result.expect("full text");
                                 let after: usize = text.body.iter().map(|b| if let Block::Text(t) = b { t.len() } else { 0 }).sum();
                                 println!("texto completo en {:.1?}: {before} → {after} caracteres (corte original: {:?} bytes)", t0.elapsed(), cut.partial);
                                 assert!(after > before, "el texto completo no es más largo que el cortado");
@@ -1147,11 +1147,11 @@ mod tests {
             let count = |f: &dyn Fn(&Email) -> bool| e.iter().filter(|x| f(x)).count();
             let dup = e.len() - e.iter().map(|x| (x.folder, x.uid)).collect::<std::collections::HashSet<_>>().len();
             println!("sin leer: {}   con adjuntos: {}   cortados: {}   duplicados: {dup}", count(&|x| x.unread), count(&|x| !x.attachments.is_empty()), count(&|x| x.partial.is_some()));
-            println!("remitente vacío: {}   sin asunto: {}   ilegibles: {}   sin texto: {}", count(&|x| x.from.is_empty()), count(&|x| x.subject == "(sin asunto)"), count(&|x| x.subject == "(mensaje ilegible)"), count(&|x| matches!(x.body.as_slice(), [Block::Text(t)] if t == "(sin texto)")));
+            println!("remitente vacío: {}   sin asunto: {}   ilegibles: {}   sin texto: {}", count(&|x| x.from.is_empty()), count(&|x| x.subject == "(no subject)"), count(&|x| x.subject == "(unreadable message)"), count(&|x| matches!(x.body.as_slice(), [Block::Text(t)] if t == "(no text)")));
             println!("actividad 14 días: {:?} (suma {})   total en bandeja: {}", o.activity, o.activity.iter().sum::<u32>(), o.total_mails);
             assert!(!e.is_empty());
             assert_eq!(dup, 0, "hay correos repetidos entre trozos");
-            assert_eq!(count(&|x| x.subject == "(mensaje ilegible)"), 0, "hay mensajes que mail-parser no pudo leer");
+            assert_eq!(count(&|x| x.subject == "(unreadable message)"), 0, "hay mensajes que mail-parser no pudo leer");
         }
     }
 
@@ -1315,7 +1315,7 @@ mod tests {
             assert_eq!(flags(&backend, "INBOX", uid).await, (false, false), "sin marcas otra vez");
             println!("marcas: ok");
 
-            let archived = backend.move_to(Folder::Inbox, &[uid], Folder::Archive).await.expect("archivar");
+            let archived = backend.move_to(Folder::Inbox, &[uid], Folder::Archive).await.expect("archive");
             println!("archivado: {archived:?}");
             assert_eq!(archived.len(), 1, "el servidor no dijo el uid nuevo (COPYUID)");
             let archive = backend.location_of(Folder::Archive).unwrap().to_string();
@@ -1325,7 +1325,7 @@ mod tests {
             // Un archivado solo puede ir a la papelera o a spam.
             assert!(backend.move_to(Folder::Archive, &[archived[0].1], Folder::Inbox).await.is_err());
 
-            let trashed = backend.move_to(Folder::Archive, &[archived[0].1], Folder::Trash).await.expect("a la papelera");
+            let trashed = backend.move_to(Folder::Archive, &[archived[0].1], Folder::Trash).await.expect("move to trash");
             println!("en la papelera: {trashed:?}");
             assert_eq!(trashed.len(), 1);
             let trash = backend.location_of(Folder::Trash).unwrap().to_string();
@@ -1375,7 +1375,7 @@ mod tests {
                 }
             };
             println!("llegó a la bandeja a los {:.1?}", started.elapsed());
-            let trashed = backend.move_to(Folder::Inbox, &[uid], Folder::Trash).await.expect("a la papelera");
+            let trashed = backend.move_to(Folder::Inbox, &[uid], Folder::Trash).await.expect("move to trash");
             purge(&backend, trashed[0].1).await;
             println!("borrado: ok");
         });
@@ -1402,7 +1402,7 @@ mod tests {
                 attachments: vec![attached(Source::File(file.clone()))],
                 ..Default::default()
             };
-            let first = backend.save_draft(&message).await.expect("guardar el borrador");
+            let first = backend.save_draft(&message).await.expect("save the draft");
             assert_ne!(first, 0, "no se encontró el uid del borrador");
             println!("guardado: uid {first}");
 
@@ -1441,7 +1441,7 @@ mod tests {
             assert_eq!(kind, "text/plain");
             assert_eq!(bytes, content, "el adjunto llegó intacto");
 
-            backend.delete_draft(second).await.expect("descartar");
+            backend.delete_draft(second).await.expect("discard");
             assert!(!exists(second).await, "borrado del todo");
             println!("descartado: ok");
         });

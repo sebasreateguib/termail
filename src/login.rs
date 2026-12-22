@@ -18,30 +18,30 @@ pub fn fail(message: impl std::fmt::Display) -> ! {
 
 pub fn run(args: &[String]) -> io::Result<()> {
     if !io::stdin().is_terminal() {
-        fail("login necesita una terminal interactiva para pedir la contraseña");
+        fail("login needs an interactive terminal to ask for the password");
     }
 
     let address = match args.first() {
         Some(a) => a.trim().to_string(),
-        None => prompt_line("Correo: ")?,
+        None => prompt_line("Email: ")?,
     };
     if !provider::looks_like_address(&address) {
-        fail(format!("«{address}» no parece una dirección de correo"));
+        fail(format!("“{address}” doesn't look like an email address"));
     }
     let Some(provider) = provider::detect(&address) else {
-        fail("por ahora solo funciona con Gmail (@gmail.com). iCloud, Fastmail y Yahoo llegarán después");
+        fail("only Gmail (@gmail.com) works for now. iCloud, Fastmail and Yahoo will come later");
     };
 
     println!("\n{}\n", provider.password_help);
-    let Some(password) = read_secret("Contraseña de aplicación: ")? else {
-        fail("cancelado");
+    let Some(password) = read_secret("App password: ")? else {
+        fail("canceled");
     };
     let password = normalize_password(&password);
     if password.is_empty() {
-        fail("la contraseña está vacía");
+        fail("the password is empty");
     }
 
-    println!("Conectando con {} ({})…", provider.name, provider.imap_host);
+    println!("Connecting to {} ({})…", provider.name, provider.imap_host);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let summary = match rt.block_on(verify(provider, &address, &password)) {
         Ok(s) => s,
@@ -49,26 +49,26 @@ pub fn run(args: &[String]) -> io::Result<()> {
     };
 
     if let Err(e) = credentials::save(&address, &password) {
-        fail(format!("la contraseña funciona, pero no se pudo guardar en el llavero: {e}"));
+        fail(format!("the password works, but it couldn't be saved to the keychain: {e}"));
     }
     // Se vuelve a leer para asegurar que el llavero la devuelve de verdad.
     match credentials::load_default() {
         Ok(Some(c)) if c.address == address && c.password == password => {}
-        Ok(_) => fail("se guardó en el llavero, pero al releerla no coincide"),
-        Err(e) => fail(format!("se guardó en el llavero, pero no se pudo releer: {e}")),
+        Ok(_) => fail("it was saved to the keychain, but reading it back gives something different"),
+        Err(e) => fail(format!("it was saved to the keychain, but couldn't be read back: {e}")),
     }
 
-    println!("✓ Sesión iniciada como {address}");
+    println!("✓ Signed in as {address}");
     println!("  {summary}");
-    println!("  La contraseña quedó guardada en el llavero del sistema.");
+    println!("  The password was saved to the system keychain.");
     Ok(())
 }
 
 pub fn logout() -> io::Result<()> {
     match credentials::forget_default() {
-        Ok(Some(address)) => println!("✓ Sesión cerrada: se borró la contraseña de {address} del llavero"),
-        Ok(None) => println!("No había ninguna sesión iniciada"),
-        Err(e) => fail(format!("no se pudo borrar del llavero: {e}")),
+        Ok(Some(address)) => println!("✓ Signed out: the password for {address} was removed from the keychain"),
+        Ok(None) => println!("You weren't signed in"),
+        Err(e) => fail(format!("couldn't remove it from the keychain: {e}")),
     }
     Ok(())
 }
@@ -78,15 +78,15 @@ async fn verify(provider: &Provider, address: &str, password: &str) -> Result<St
     let mut session = imap::login(provider, address, password).await.map_err(|e| {
         let hint = match e {
             imap::ConnectError::BadPassword | imap::ConnectError::NeedsAppPassword => {
-                "\n  Revisa que sea una contraseña de aplicación (https://myaccount.google.com/apppasswords), no la de tu cuenta."
+                "\n  Check that it's an app password (https://myaccount.google.com/apppasswords), not your account password."
             }
             _ => "",
         };
         format!("{e}{hint}")
     })?;
-    let inbox = session.select("INBOX").await.map_err(|e| format!("no se pudo abrir la bandeja de entrada: {e}"))?;
-    let unseen = inbox.unseen.map(|n| format!(" (el primero sin leer es el #{n})")).unwrap_or_default();
-    let summary = format!("Bandeja de entrada: {} correos{unseen}", inbox.exists);
+    let inbox = session.select("INBOX").await.map_err(|e| format!("couldn't open the inbox: {e}"))?;
+    let unseen = inbox.unseen.map(|n| format!(" (the first unread one is #{n})")).unwrap_or_default();
+    let summary = format!("Inbox: {} emails{unseen}", inbox.exists);
     let _ = session.logout().await;
     Ok(summary)
 }

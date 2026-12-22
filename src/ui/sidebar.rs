@@ -13,7 +13,7 @@ use crate::theme::*;
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let focused = app.focus == Focus::Sidebar;
-    let block = panel("Buzón", focused);
+    let block = panel("Mailbox", focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -33,7 +33,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         );
     };
 
-    section(buf, y, "CARPETAS");
+    section(buf, y, "FOLDERS");
     y += 1;
 
     let mut labels_started = false;
@@ -47,7 +47,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
             if y >= bottom {
                 break;
             }
-            section(buf, y, "ETIQUETAS");
+            section(buf, y, "LABELS");
             y += 1;
         }
 
@@ -104,11 +104,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
 
     // Cómo va la sincronización y cuánto hay cargado, abajo del todo.
     let (icon, color, status) = match &app.sync.phase {
-        Phase::Loading => ("⟳ ", ACCENT, "Descargando…"),
-        Phase::Failed(_) => ("✗ ", RED, "Sin conexión"),
-        Phase::Done if app.sync.trouble.is_some() => ("✗ ", YELLOW, "Sin conexión"),
-        Phase::Done if app.changes.in_flight() > 0 => ("⟳ ", ACCENT, "Guardando cambios…"),
-        Phase::Done => ("⟳ ", GREEN, "Todo sincronizado"),
+        Phase::Loading => ("⟳ ", ACCENT, "Downloading…"),
+        Phase::Failed(_) => ("✗ ", RED, "Offline"),
+        Phase::Done if app.sync.trouble.is_some() => ("✗ ", YELLOW, "Offline"),
+        Phase::Done if app.changes.in_flight() > 0 => ("⟳ ", ACCENT, "Saving changes…"),
+        Phase::Done => ("⟳ ", GREEN, "All synced"),
     };
     let card = [
         Line::from(Span::styled("─".repeat(inner.width as usize), Style::new().fg(BORDER))),
@@ -116,8 +116,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(icon, Style::new().fg(color)),
             Span::styled(status, Style::new().fg(SUBTEXT)),
         ]),
-        Line::from(Span::styled(format!("{} correos cargados", text::thousands(app.emails.len() as u32)), Style::new().fg(MUTED))),
-        Line::from(Span::styled(format!("{} en la bandeja", text::thousands(app.total_mails)), Style::new().fg(MUTED))),
+        Line::from(Span::styled(format!("{} emails loaded", text::thousands(app.emails.len() as u32)), Style::new().fg(MUTED))),
+        Line::from(Span::styled(format!("{} in the inbox", text::thousands(app.total_mails)), Style::new().fg(MUTED))),
     ];
     let card_h = card.len() as u16;
     if bottom > y + card_h {

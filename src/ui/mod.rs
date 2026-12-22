@@ -140,7 +140,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
     if screener > 0 && !compact {
         left.push(Span::styled("   ◆ ", Style::new().fg(PEACH)));
         left.push(Span::styled(
-            format!("{screener} remitentes nuevos esperan"),
+            format!("{screener} new senders waiting"),
             Style::new().fg(MUTED),
         ));
     }
@@ -148,14 +148,14 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
     let mut right = Vec::new();
     if let Some(left_s) = app.undo_remaining() {
         right.push(Span::styled(
-            format!("↑ enviando en {:.0}s   ", left_s.ceil()),
+            format!("↑ sending in {:.0}s   ", left_s.ceil()),
             Style::new().fg(YELLOW),
         ));
     }
     if !compact {
         right.extend([
             Span::styled("● ", Style::new().fg(PEACH)),
-            Span::styled(format!("{unread} sin leer   "), Style::new().fg(SUBTEXT)),
+            Span::styled(format!("{unread} unread   "), Style::new().fg(SUBTEXT)),
         ]);
     }
     match &app.sync.phase {
@@ -165,23 +165,23 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
         ]),
         Phase::Done if app.changes.in_flight() > 0 => right.extend([
             Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
-            Span::styled("guardando en el servidor… ", Style::new().fg(SUBTEXT)),
+            Span::styled("saving to the server… ", Style::new().fg(SUBTEXT)),
         ]),
         Phase::Done if app.sync.refreshing => right.extend([
             Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
-            Span::styled("actualizando… ", Style::new().fg(SUBTEXT)),
+            Span::styled("refreshing… ", Style::new().fg(SUBTEXT)),
         ]),
         Phase::Done if app.sync.trouble.is_some() => right.extend([
             Span::styled("✗ ", Style::new().fg(YELLOW)),
-            Span::styled(format!("sin conexión, reintentando · datos de {} ", sync::ago(app.sync.synced_at)), Style::new().fg(YELLOW)),
+            Span::styled(format!("offline, retrying · data from {} ", sync::ago(app.sync.synced_at)), Style::new().fg(YELLOW)),
         ]),
         Phase::Done => right.extend([
             Span::styled("⟳ ", Style::new().fg(GREEN)),
-            Span::styled(format!("sincronizado {} ", sync::ago(app.sync.synced_at)), Style::new().fg(MUTED)),
+            Span::styled(format!("synced {} ", sync::ago(app.sync.synced_at)), Style::new().fg(MUTED)),
         ]),
         Phase::Failed(message) => right.extend([
             Span::styled("✗ ", Style::new().fg(RED)),
-            Span::styled(format!("sin conexión: {} ", text::truncate(message, 48)), Style::new().fg(RED)),
+            Span::styled(format!("offline: {} ", text::truncate(message, 48)), Style::new().fg(RED)),
         ]),
     }
 
@@ -198,50 +198,50 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let in_screener = app.current().is_some_and(|e| e.folder == Folder::Screener);
 
     let mut keys: Vec<(&str, &str)> = match &app.overlay {
-        Overlay::Search(_) => vec![("↑↓", "mover"), ("enter", "abrir"), ("ctrl+u", "borrar"), ("esc", "cerrar")],
-        Overlay::Compose(s) if s.picking.is_some() => vec![("tab", "completar"), ("enter", "adjuntar"), ("ctrl+u", "borrar"), ("esc", "cancelar")],
+        Overlay::Search(_) => vec![("↑↓", "move"), ("enter", "open"), ("ctrl+u", "clear"), ("esc", "close")],
+        Overlay::Compose(s) if s.picking.is_some() => vec![("tab", "complete"), ("enter", "attach"), ("ctrl+u", "clear"), ("esc", "cancel")],
         Overlay::Compose(s) => {
             // Si no caben, se pierden los últimos: lo menos necesario va al final.
-            let mut k = vec![("tab", "campo"), ("ctrl+s", "enviar"), ("ctrl+a", "adjuntar"), ("esc", "guardar borrador"), ("ctrl+d", "descartar")];
+            let mut k = vec![("tab", "field"), ("ctrl+s", "send"), ("ctrl+a", "attach"), ("esc", "save draft"), ("ctrl+d", "discard")];
             if !s.attachments.is_empty() {
-                k.push(("ctrl+x", "quitar adjunto"));
+                k.push(("ctrl+x", "remove attachment"));
             }
             k
         }
-        Overlay::Help => vec![("esc", "cerrar")],
+        Overlay::Help => vec![("esc", "close")],
         Overlay::None => match app.focus {
             Focus::Sidebar => vec![
-                ("j/k", "mover"),
-                ("enter", "abrir carpeta"),
-                ("/", "buscar"),
-                ("c", "redactar"),
-                ("1-4", "pestañas"),
+                ("j/k", "move"),
+                ("enter", "open folder"),
+                ("/", "search"),
+                ("c", "compose"),
+                ("1-4", "tabs"),
             ],
             Focus::List => {
                 let in_drafts = app.current().is_some_and(|e| e.folder == Folder::Drafts);
-                let mut k = vec![("j/k", "mover"), ("enter", if in_drafts { "seguir escribiendo" } else { "leer" })];
+                let mut k = vec![("j/k", "move"), ("enter", if in_drafts { "keep writing" } else { "read" })];
                 if in_screener {
-                    k.extend([("a", "aceptar"), ("b", "bloquear")]);
+                    k.extend([("a", "accept"), ("b", "block")]);
                 } else {
-                    k.extend([("e", "archivar"), ("s", "destacar")]);
+                    k.extend([("e", "archive"), ("s", "star")]);
                 }
-                k.extend([("/", "buscar"), ("c", "redactar"), ("1-4", "pestañas")]);
+                k.extend([("/", "search"), ("c", "compose"), ("1-4", "tabs")]);
                 k
             }
             Focus::Reader => {
-                let mut k = vec![("j/k", "desplazar")];
+                let mut k = vec![("j/k", "scroll")];
                 if in_screener {
-                    k.extend([("a", "aceptar"), ("b", "bloquear")]);
+                    k.extend([("a", "accept"), ("b", "block")]);
                 } else {
-                    k.extend([("r", "responder"), ("f", "reenviar"), ("e", "archivar"), ("s", "destacar")]);
+                    k.extend([("r", "reply"), ("f", "forward"), ("e", "archive"), ("s", "star")]);
                 }
-                k.extend([("/", "buscar"), ("esc", "volver")]);
+                k.extend([("/", "search"), ("esc", "back")]);
                 k
             }
         },
     };
     if app.pending.is_some() && matches!(app.overlay, Overlay::None) {
-        keys.insert(0, ("z", "deshacer envío"));
+        keys.insert(0, ("z", "undo send"));
     }
 
     let chip = |key: &str, label: &str| {
@@ -251,7 +251,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         ]
     };
 
-    let right: Vec<Span> = [("?", "ayuda"), ("q", "salir")]
+    let right: Vec<Span> = [("?", "help"), ("q", "quit")]
         .iter()
         .flat_map(|(k, l)| chip(k, l))
         .collect();

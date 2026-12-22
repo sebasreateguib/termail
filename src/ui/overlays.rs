@@ -75,7 +75,7 @@ fn cursor(app: &App) -> Span<'static> {
 
 fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
     let rect = centered(area, 100, 30);
-    let inner = window(frame, rect, "Buscar", ACCENT);
+    let inner = window(frame, rect, "Search", ACCENT);
     let w = inner.width as usize;
 
     let [input, rule, results, footer] = Layout::vertical([
@@ -91,7 +91,7 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
     if s.query.is_empty() {
         left.push(cursor(app));
         left.push(Span::styled(
-            "Busca por remitente, asunto o contenido…",
+            "Search by sender, subject or content…",
             Style::new().fg(MUTED),
         ));
     } else {
@@ -99,7 +99,7 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
         left.push(cursor(app));
     }
     let count = Span::styled(
-        format!("{} resultados", s.results.len()),
+        format!("{} results", s.results.len()),
         Style::new().fg(MUTED),
     );
     frame.render_widget(text::spread(left, vec![count], w), input);
@@ -109,8 +109,8 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
     if s.results.is_empty() {
         let msg = Paragraph::new(vec![
             Line::raw(""),
-            Line::from(Span::styled(format!("Nada coincide con «{}»", s.query), Style::new().fg(SUBTEXT))),
-            Line::from(Span::styled("Prueba con otra palabra o con parte de un nombre", Style::new().fg(MUTED))),
+            Line::from(Span::styled(format!("Nothing matches “{}”", s.query), Style::new().fg(SUBTEXT))),
+            Line::from(Span::styled("Try another word or part of a name", Style::new().fg(MUTED))),
         ])
         .alignment(Alignment::Center);
         frame.render_widget(msg, results);
@@ -147,7 +147,7 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
             let mut line2 = vec![Span::raw(" ")];
             line2.extend(text::highlighted(&e.subject, &hit.subject_hits, Style::new().fg(SUBTEXT), hl));
             if hit.in_body {
-                line2.push(Span::styled("  · coincide en el contenido", Style::new().fg(MUTED).add_modifier(Modifier::ITALIC)));
+                line2.push(Span::styled("  · matches in the content", Style::new().fg(MUTED).add_modifier(Modifier::ITALIC)));
             }
             buf.set_line(results.x, y + 1, &Line::from(text::truncate_spans(line2, w)), results.width);
         }
@@ -156,9 +156,9 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
     let hint = text::spread(
         vec![
             Span::styled("⚡ ", Style::new().fg(YELLOW)),
-            Span::styled("búsqueda local · funciona sin conexión", Style::new().fg(MUTED)),
+            Span::styled("local search · works offline", Style::new().fg(MUTED)),
         ],
-        vec![Span::styled("prueba: «lcf», «factura», «rust»", Style::new().fg(MUTED))],
+        vec![Span::styled("try: “lcf”, “invoice”, “rust”", Style::new().fg(MUTED))],
         w,
     );
     frame.render_widget(hint, footer);
@@ -202,13 +202,13 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
 
     frame.render_widget(
         Line::from(vec![
-            Span::styled(format!("{:<9}", "De"), Style::new().fg(MUTED)),
+            Span::styled(format!("{:<9}", "From"), Style::new().fg(MUTED)),
             Span::styled(app.account.address.clone(), Style::new().fg(SUBTEXT)),
         ]),
         from,
     );
-    frame.render_widget(field("Para", &s.to, "nombre@ejemplo.com", s.field == ComposeField::To), to);
-    frame.render_widget(field("Asunto", &s.subject, "(sin asunto)", s.field == ComposeField::Subject), subject);
+    frame.render_widget(field("To", &s.to, "name@example.com", s.field == ComposeField::To), to);
+    frame.render_widget(field("Subject", &s.subject, "(no subject)", s.field == ComposeField::Subject), subject);
     frame.render_widget(Span::styled("─".repeat(w), Style::new().fg(BORDER)), rule);
 
     // Cuerpo.
@@ -219,7 +219,7 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
         if active {
             spans.push(cursor(app));
         }
-        spans.push(Span::styled("Escribe tu mensaje…", Style::new().fg(BORDER)));
+        spans.push(Span::styled("Write your message…", Style::new().fg(BORDER)));
         lines.push(Line::from(spans));
     } else {
         let wrapped = text::wrap(&s.body, w.saturating_sub(1));
@@ -245,18 +245,18 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
     let att_lines: Vec<Line> = if let Some(input) = &s.picking {
         vec![
             Line::from(vec![
-                Span::styled("▤ Adjuntar ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled("▤ Attach ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
                 Span::styled(input.clone(), Style::new().fg(TEXT)),
                 cursor(app),
             ]),
-            Line::from(Span::styled("  Escribe o arrastra aquí la ruta · tab completa · enter adjunta · esc cancela", Style::new().fg(MUTED))),
+            Line::from(Span::styled("  Type the path or drop the file here · tab completes · enter attaches · esc cancels", Style::new().fg(MUTED))),
         ]
     } else if s.attachments.is_empty() {
         vec![Line::from(vec![
             Span::styled("▤ ", Style::new().fg(MUTED)),
-            Span::styled("Sin adjuntos · ", Style::new().fg(MUTED)),
+            Span::styled("No attachments · ", Style::new().fg(MUTED)),
             Span::styled("ctrl+a", Style::new().fg(ACCENT)),
-            Span::styled(" para adjuntar un archivo", Style::new().fg(MUTED)),
+            Span::styled(" to attach a file", Style::new().fg(MUTED)),
         ])]
     } else {
         // Las fichas pasan a la línea de abajo cuando no caben.
@@ -282,9 +282,9 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
     frame.render_widget(Paragraph::new(att_lines), attachments);
 
     let send = text::spread(
-        vec![Span::styled("Podrás deshacer el envío durante 5 segundos", Style::new().fg(MUTED))],
+        vec![Span::styled("You can undo sending for 5 seconds", Style::new().fg(MUTED))],
         vec![Span::styled(
-            "  Enviar  ctrl+s  ",
+            "  Send  ctrl+s  ",
             Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD),
         )],
         w,
@@ -296,7 +296,7 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
 
 fn help(frame: &mut Frame, area: Rect) {
     let rect = centered(area, 96, 24);
-    let inner = window(frame, rect, "Atajos de teclado", ACCENT);
+    let inner = window(frame, rect, "Keyboard shortcuts", ACCENT);
     let [left, right] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
         .spacing(4)
         .areas(inner);
@@ -317,48 +317,48 @@ fn help(frame: &mut Frame, area: Rect) {
     };
 
     let mut l = section(
-        "NAVEGACIÓN",
+        "NAVIGATION",
         &[
-            ("j / k", "bajar / subir"),
-            ("h / l", "panel anterior / siguiente"),
-            ("tab", "siguiente panel"),
-            ("enter", "abrir"),
-            ("esc", "volver"),
-            ("g / G", "inicio / final"),
-            ("1 - 4", "pestañas de la bandeja"),
+            ("j / k", "down / up"),
+            ("h / l", "previous / next panel"),
+            ("tab", "next panel"),
+            ("enter", "open"),
+            ("esc", "back"),
+            ("g / G", "top / bottom"),
+            ("1 - 4", "inbox tabs"),
         ],
     );
     l.extend(section(
-        "AL REDACTAR",
+        "COMPOSING",
         &[
-            ("ctrl+s", "enviar"),
-            ("ctrl+a", "adjuntar un archivo"),
-            ("ctrl+x", "quitar el último adjunto"),
-            ("ctrl+d", "descartar"),
-            ("esc", "guardar en Borradores"),
+            ("ctrl+s", "send"),
+            ("ctrl+a", "attach a file"),
+            ("ctrl+x", "remove the last attachment"),
+            ("ctrl+d", "discard"),
+            ("esc", "save to Drafts"),
         ],
     ));
-    l.extend(section("GENERAL", &[("?", "esta ayuda"), ("q", "salir")]));
+    l.extend(section("GENERAL", &[("?", "this help"), ("q", "quit")]));
 
     let mut r = section(
-        "CORREO",
+        "EMAIL",
         &[
-            ("c", "redactar"),
-            ("r", "responder"),
-            ("f", "reenviar"),
-            ("e", "archivar"),
-            ("d", "a la papelera"),
-            ("s", "destacar"),
-            ("u", "marcar leído / no leído"),
+            ("c", "compose"),
+            ("r", "reply"),
+            ("f", "forward"),
+            ("e", "archive"),
+            ("d", "move to trash"),
+            ("s", "star"),
+            ("u", "mark read / unread"),
         ],
     );
     r.extend(section(
-        "HERRAMIENTAS",
+        "TOOLS",
         &[
-            ("/", "buscar"),
-            ("a / b", "aceptar / bloquear remitente"),
-            ("z", "deshacer envío"),
-            ("R", "actualizar ahora"),
+            ("/", "search"),
+            ("a / b", "accept / block sender"),
+            ("z", "undo send"),
+            ("R", "refresh now"),
         ],
     ));
 
@@ -371,7 +371,7 @@ fn help(frame: &mut Frame, area: Rect) {
 pub fn draw_toast(frame: &mut Frame, area: Rect, app: &App) {
     // El aviso de envío pendiente tiene prioridad: muestra la cuenta atrás.
     if let (Some(p), Some(left)) = (&app.pending, app.undo_remaining()) {
-        let subject = if p.draft.subject.trim().is_empty() { "(sin asunto)" } else { p.draft.subject.trim() };
+        let subject = if p.draft.subject.trim().is_empty() { "(no subject)" } else { p.draft.subject.trim() };
         let w: u16 = 50;
         let rect = Rect::new(area.right().saturating_sub(w + 1), area.bottom().saturating_sub(5), w, 4);
         frame.render_widget(Clear, rect);
@@ -387,12 +387,12 @@ pub fn draw_toast(frame: &mut Frame, area: Rect, app: &App) {
         let line1 = text::spread(
             vec![
                 Span::styled("↑ ", Style::new().fg(YELLOW)),
-                Span::styled(format!("Enviando «{}»", text::truncate(subject, iw - 20)), Style::new().fg(TEXT)),
+                Span::styled(format!("Sending “{}”", text::truncate(subject, iw - 20)), Style::new().fg(TEXT)),
             ],
             vec![Span::styled(format!("{:.0}s", left.ceil()), Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))],
             iw,
         );
-        let hint = " z deshacer";
+        let hint = " z undo";
         let bar_w = iw.saturating_sub(text::width(hint) + 1);
         let progress = 1.0 - left / crate::app::UNDO_WINDOW.as_secs_f32();
         let filled = (progress * bar_w as f32).round() as usize;
@@ -401,7 +401,7 @@ pub fn draw_toast(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled("━".repeat(bar_w - filled.min(bar_w)), Style::new().fg(BORDER)),
             Span::raw(" "),
             Span::styled("z", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled(" deshacer", Style::new().fg(MUTED)),
+            Span::styled(" undo", Style::new().fg(MUTED)),
         ]);
         frame.render_widget(Paragraph::new(vec![line1, line2]), inner);
         return;

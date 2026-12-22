@@ -226,7 +226,7 @@ where
     F: FnOnce() -> Fut,
 {
     let mut ch = Channel { events, requests, known: HashMap::new(), inbox_total: 0, refresh: false };
-    ch.send(Event::Status("Conectando…".into()));
+    ch.send(Event::Status("Connecting…".into()));
     let backend = match connect().await {
         Ok(b) => b,
         Err(e) => {
@@ -297,7 +297,7 @@ async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel
 async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first: bool) -> Result<bool, BackendError> {
     for folder in backend.folders().await? {
         if first {
-            ch.send(Event::Status(format!("Descargando {}…", folder.name())));
+            ch.send(Event::Status(format!("Downloading {}…", folder.name())));
         }
         let (limit, chunk) = plan.for_folder(folder);
         let known: Vec<u32> = ch.known.get(&folder).into_iter().flatten().copied().collect();
@@ -375,9 +375,9 @@ mod tests {
         let w = mock_worker(Plan { inbox_limit: 100, inbox_chunk: 4, ..Plan::default() });
         let events = collect(&w, |e| matches!(e, Event::Done));
 
-        assert!(matches!(&events[0], Event::Status(s) if s == "Conectando…"), "{events:?}");
+        assert!(matches!(&events[0], Event::Status(s) if s == "Connecting…"), "{events:?}");
         assert!(matches!(&events[1], Event::Ready { account } if account.address == "yo@ejemplo.com"), "{:?}", events[1]);
-        assert!(matches!(&events[2], Event::Status(s) if s.contains("Bandeja")), "{:?}", events[2]);
+        assert!(matches!(&events[2], Event::Status(s) if s.contains("Inbox")), "{:?}", events[2]);
 
         let inbox: Vec<usize> = events.iter().filter_map(|e| match e {
             Event::Emails { folder: Folder::Inbox, emails, .. } => Some(emails.len()),
@@ -418,7 +418,7 @@ mod tests {
         w.request(Request::FullText { folder: Folder::Inbox, uid: 7 });
         let events = collect(&w, |e| matches!(e, Event::FullText { .. }));
         match events.last() {
-            Some(Event::FullText { folder: Folder::Inbox, uid: 7, result: Err(msg) }) => assert!(msg.contains("datos de prueba"), "{msg}"),
+            Some(Event::FullText { folder: Folder::Inbox, uid: 7, result: Err(msg) }) => assert!(msg.contains("sample data"), "{msg}"),
             other => panic!("{other:?}"),
         }
         w.shutdown(Duration::from_secs(2));
@@ -436,7 +436,7 @@ mod tests {
         let results: Vec<_> = events.iter().filter_map(|e| match e { Event::Changed { id, result } => Some((*id, result.clone())), _ => None }).collect();
         assert_eq!(results[0], (1, Ok(vec![])));
         assert_eq!(results[1], (2, Ok(vec![(5, 1005), (6, 1006)])));
-        assert!(matches!(&results[2], (3, Err(m)) if m.contains("ya no existe")), "{results:?}");
+        assert!(matches!(&results[2], (3, Err(m)) if m.contains("no longer exists")), "{results:?}");
         w.shutdown(Duration::from_secs(2));
     }
 

@@ -35,10 +35,10 @@ pub enum ComposeKind {
 impl ComposeKind {
     pub fn title(self) -> &'static str {
         match self {
-            ComposeKind::New => "Nuevo mensaje",
-            ComposeKind::Reply => "Responder",
-            ComposeKind::Forward => "Reenviar",
-            ComposeKind::Draft => "Borrador",
+            ComposeKind::New => "New message",
+            ComposeKind::Reply => "Reply",
+            ComposeKind::Forward => "Forward",
+            ComposeKind::Draft => "Draft",
         }
     }
 }
@@ -91,7 +91,7 @@ impl ComposeState {
 
     pub fn subject_or_default(&self) -> String {
         let s = self.subject.trim();
-        if s.is_empty() { "(sin asunto)".into() } else { s.to_string() }
+        if s.is_empty() { "(no subject)".into() } else { s.to_string() }
     }
 
     pub fn outgoing(&self) -> Outgoing {
@@ -145,21 +145,21 @@ impl App {
 
     /// Reenvía un correo: su texto va debajo y sus adjuntos van con él.
     pub(crate) fn open_forward(&mut self, i: usize) {
-        if !self.whole_text_ready(i, "el mensaje") {
+        if !self.whole_text_ready(i, "the message") {
             return;
         }
         let e = &self.emails[i];
         let mine = matches!(e.folder, Folder::Sent | Folder::Drafts);
         let from = if mine { self.account.address.clone() } else if e.addr.is_empty() || e.addr == e.from { e.from.clone() } else { format!("{} <{}>", e.from, e.addr) };
         let mut quoted = format!(
-            "---------- Mensaje reenviado ----------\nDe: {from}\nFecha: {}\nAsunto: {}\nPara: {}\n\n{}",
+            "---------- Forwarded message ----------\nFrom: {from}\nDate: {}\nSubject: {}\nTo: {}\n\n{}",
             dates::full(e.received_at, &self.now),
             e.subject,
             e.to,
             body_text(e)
         );
         if e.partial.is_some() {
-            quoted.push_str("\n\n[…] (no se pudo descargar el resto del mensaje)");
+            quoted.push_str("\n\n[…] (the rest of the message couldn't be downloaded)");
         }
 
         // Los adjuntos se descargan del original al enviar: hace falta saber dónde están.
@@ -180,20 +180,20 @@ impl App {
         self.overlay = Overlay::Compose(state);
         match left_out {
             0 => {}
-            1 => self.toast("Un adjunto no se puede reenviar: el correo aún no está en el servidor", ToastKind::Warning),
-            n => self.toast(format!("{n} adjuntos no se pueden reenviar: el correo aún no está en el servidor"), ToastKind::Warning),
+            1 => self.toast("One attachment can't be forwarded: the email isn't on the server yet", ToastKind::Warning),
+            n => self.toast(format!("{n} attachments can't be forwarded: the email isn't on the server yet"), ToastKind::Warning),
         }
     }
 
     /// Retoma un borrador de la carpeta Borradores.
     pub(crate) fn open_draft(&mut self, i: usize) {
-        if self.busy(i) || !self.whole_text_ready(i, "el borrador") {
+        if self.busy(i) || !self.whole_text_ready(i, "the draft") {
             return;
         }
         let e = &self.emails[i];
         let mut state = ComposeState::new(ComposeKind::Draft);
         state.to = e.to.clone();
-        state.subject = if e.subject == "(sin asunto)" { String::new() } else { e.subject.clone() };
+        state.subject = if e.subject == "(no subject)" { String::new() } else { e.subject.clone() };
         state.body = body_text(e);
         state.in_reply_to = e.in_reply_to.clone();
         state.attachments = e
@@ -217,7 +217,7 @@ impl App {
     fn whole_text_ready(&mut self, i: usize, what: &str) -> bool {
         let waiting = matches!(self.text_note(&self.emails[i]), Some(TextNote::Downloading | TextNote::Partial(_)));
         if waiting {
-            self.toast(format!("Un momento: {what} todavía se está descargando"), ToastKind::Warning);
+            self.toast(format!("One moment: {what} is still downloading"), ToastKind::Warning);
         }
         !waiting
     }
@@ -258,9 +258,9 @@ impl App {
             KeyCode::Char('x') if ctrl => match state.attachments.pop() {
                 Some(a) => {
                     state.dirty = true;
-                    self.toast(format!("Adjunto quitado: {}", a.name), ToastKind::Info);
+                    self.toast(format!("Attachment removed: {}", a.name), ToastKind::Info);
                 }
-                None => self.toast("No hay adjuntos que quitar", ToastKind::Info),
+                None => self.toast("There are no attachments to remove", ToastKind::Info),
             },
             KeyCode::Tab => {
                 state.field = match state.field {
@@ -306,7 +306,7 @@ impl App {
                 let typed = input.clone();
                 match attach_file(&state.attachments, &typed) {
                     Ok(a) => {
-                        self.toast(format!("Adjuntado: {} ({})", a.name, a.size), ToastKind::Success);
+                        self.toast(format!("Attached: {} ({})", a.name, a.size), ToastKind::Success);
                         state.attachments.push(a);
                         state.dirty = true;
                         state.picking = None;
@@ -322,7 +322,7 @@ impl App {
                     let more = if names.len() > shown.len() { format!("  (+{})", names.len() - shown.len()) } else { String::new() };
                     self.toast(format!("{}{more}", shown.join("  ")), ToastKind::Info);
                 }
-                Completion::Nothing => self.toast("Ningún archivo empieza así", ToastKind::Info),
+                Completion::Nothing => self.toast("No file starts like that", ToastKind::Info),
             },
             KeyCode::Backspace => {
                 input.pop();
@@ -372,23 +372,23 @@ fn expand_home(text: &str) -> PathBuf {
 /// Comprueba el archivo y lo prepara para adjuntarlo. `Err` con el aviso para el usuario.
 pub fn attach_file(already: &[Attached], input: &str) -> Result<Attached, String> {
     if input.trim().is_empty() {
-        return Err("Escribe la ruta del archivo".into());
+        return Err("Type the path of the file".into());
     }
     let path = clean_path(input);
     let shown = path.display().to_string();
-    let meta = std::fs::metadata(&path).map_err(|_| format!("No existe «{shown}»"))?;
+    let meta = std::fs::metadata(&path).map_err(|_| format!("“{shown}” doesn't exist"))?;
     if meta.is_dir() {
-        return Err(format!("«{shown}» es una carpeta: elige un archivo"));
+        return Err(format!("“{shown}” is a folder: choose a file"));
     }
     let path = path.canonicalize().unwrap_or(path);
     if already.iter().any(|a| a.source == Source::File(path.clone())) {
-        return Err("Ese archivo ya está adjunto".into());
+        return Err("That file is already attached".into());
     }
     let total = already.iter().map(|a| a.bytes).sum::<u64>() + meta.len();
     if total > MAX_ATTACHMENTS {
-        return Err("Gmail no acepta más de 25 MB de adjuntos por correo".into());
+        return Err("Gmail doesn't accept more than 25 MB of attachments per email".into());
     }
-    let name = path.file_name().map_or_else(|| "adjunto".into(), |n| n.to_string_lossy().into_owned());
+    let name = path.file_name().map_or_else(|| "attachment".into(), |n| n.to_string_lossy().into_owned());
     Ok(Attached { name, size: human_size(meta.len() as usize), bytes: meta.len(), source: Source::File(path) })
 }
 
@@ -444,7 +444,7 @@ pub fn body_text(e: &Email) -> String {
             Block::Text(s) | Block::Heading(s) => s.clone(),
             Block::Quote(s) => s.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
             Block::Banner { title, subtitle, .. } => format!("{title}\n{subtitle}"),
-            Block::Image { name, .. } => format!("[imagen: {name}]"),
+            Block::Image { name, .. } => format!("[image: {name}]"),
             Block::Table { headers, rows } => std::iter::once(headers).chain(rows).map(|r| r.join(" | ")).collect::<Vec<_>>().join("\n"),
             Block::Button(label, n) => format!("[{label}] [{n}]"),
             Block::Links(links) => links.iter().enumerate().map(|(i, l)| format!("[{}] {l}", i + 1)).collect::<Vec<_>>().join("\n"),
@@ -453,7 +453,7 @@ pub fn body_text(e: &Email) -> String {
         .collect();
     let text = parts.join("\n\n");
     // Lo que pone el lector cuando el mensaje no tiene texto.
-    if text == "(sin texto)" { String::new() } else { text }
+    if text == "(no text)" { String::new() } else { text }
 }
 
 /// La copia local de un borrador en la carpeta Borradores.
@@ -465,7 +465,7 @@ pub fn draft_email(id: u64, state: &ComposeState, app: &App) -> Email {
         id,
         folder: Folder::Drafts,
         uid: 0,
-        from: if to.is_empty() { "(sin destinatario)".into() } else { to.clone() },
+        from: if to.is_empty() { "(no recipient)".into() } else { to.clone() },
         addr: to.clone(),
         to,
         subject: state.subject_or_default(),
@@ -476,7 +476,7 @@ pub fn draft_email(id: u64, state: &ComposeState, app: &App) -> Email {
         labels: vec![],
         tab: Tab::Primary,
         attachments: state.local_attachments(),
-        body: if body.trim().is_empty() { vec![Block::Text("(sin texto)".into())] } else { blocks },
+        body: if body.trim().is_empty() { vec![Block::Text("(no text)".into())] } else { blocks },
         partial: None,
         message_id: None,
         in_reply_to: state.in_reply_to.clone(),
@@ -512,10 +512,10 @@ mod tests {
 
         let a = attach_file(&[], &file.display().to_string()).unwrap();
         assert_eq!((a.name.as_str(), a.size.as_str(), a.bytes), ("informe final.pdf", "2 KB", 2048));
-        assert_eq!(attach_file(std::slice::from_ref(&a), &file.display().to_string()).unwrap_err(), "Ese archivo ya está adjunto");
-        assert!(attach_file(&[], &dir.display().to_string()).unwrap_err().contains("es una carpeta"));
-        assert!(attach_file(&[], &dir.join("no-existe.txt").display().to_string()).unwrap_err().starts_with("No existe"));
-        assert_eq!(attach_file(&[], "  ").unwrap_err(), "Escribe la ruta del archivo");
+        assert_eq!(attach_file(std::slice::from_ref(&a), &file.display().to_string()).unwrap_err(), "That file is already attached");
+        assert!(attach_file(&[], &dir.display().to_string()).unwrap_err().contains("is a folder"));
+        assert!(attach_file(&[], &dir.join("no-existe.txt").display().to_string()).unwrap_err().contains("doesn't exist"));
+        assert_eq!(attach_file(&[], "  ").unwrap_err(), "Type the path of the file");
 
         let big = Attached { name: "video.mov".into(), size: "25 MB".into(), bytes: MAX_ATTACHMENTS - 1000, source: Source::File("/x/video.mov".into()) };
         assert!(attach_file(&[big], &file.display().to_string()).unwrap_err().contains("25 MB"));
@@ -552,10 +552,10 @@ mod tests {
     #[test]
     fn forwarded_text_goes_below_what_you_write() {
         let mut s = ComposeState::new(ComposeKind::Forward);
-        s.quoted = Some("---------- Mensaje reenviado ----------\nHola".into());
-        assert_eq!(s.full_body(), "---------- Mensaje reenviado ----------\nHola");
+        s.quoted = Some("---------- Forwarded message ----------\nHola".into());
+        assert_eq!(s.full_body(), "---------- Forwarded message ----------\nHola");
         s.body = "Mira esto:\n".into();
-        assert_eq!(s.full_body(), "Mira esto:\n\n---------- Mensaje reenviado ----------\nHola");
+        assert_eq!(s.full_body(), "Mira esto:\n\n---------- Forwarded message ----------\nHola");
     }
 
     #[test]

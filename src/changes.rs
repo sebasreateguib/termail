@@ -17,7 +17,7 @@ use crate::model::{Email, Folder};
 use crate::smtp::new_message_id;
 use crate::worker::{Change, Request};
 
-const BUSY: &str = "Un momento: este correo todavía se está moviendo";
+const BUSY: &str = "One moment: this email is still being moved";
 
 #[derive(Default)]
 pub struct Changes {
@@ -133,7 +133,7 @@ impl App {
         if worker.request(Request::Change { id, change }) {
             self.changes.pending.insert(id, undo);
         } else {
-            self.revert(undo, "no hay conexión con el servidor");
+            self.revert(undo, "there is no connection to the server");
         }
     }
 
@@ -208,7 +208,7 @@ impl App {
         if let Some(uid) = message.replaces_draft {
             self.changes.gone.insert((Folder::Drafts, uid));
         }
-        self.toast(if draft.attachments.is_empty() { "Enviando…" } else { "Enviando con los adjuntos…" }, ToastKind::Info);
+        self.toast(if draft.attachments.is_empty() { "Sending…" } else { "Sending with attachments…" }, ToastKind::Info);
         self.submit(Change::Send(message), Undo::Send { id, draft, draft_copy });
     }
 
@@ -227,7 +227,7 @@ impl App {
         });
         draft.draft = Some(id);
         if self.worker.is_none() {
-            self.toast("Borrador guardado", ToastKind::Success);
+            self.toast("Draft saved", ToastKind::Success);
             return;
         }
         let mut message = draft.outgoing();
@@ -238,17 +238,17 @@ impl App {
         }
         // Hasta que el servidor diga su uid, el borrador no se puede tocar.
         self.changes.moving.insert(id);
-        self.toast("Guardando el borrador…", ToastKind::Info);
+        self.toast("Saving draft…", ToastKind::Info);
         self.submit(Change::SaveDraft(message), Undo::SaveDraft { id, previous, draft });
     }
 
     /// Descarta lo que se estaba escribiendo y, si era un borrador, lo borra.
     pub(crate) fn discard(&mut self, draft: &ComposeState) {
         let Some(email) = draft.draft.and_then(|id| self.take_email(id)) else {
-            self.toast("Mensaje descartado", ToastKind::Info);
+            self.toast("Message discarded", ToastKind::Info);
             return;
         };
-        self.toast("Borrador descartado", ToastKind::Info);
+        self.toast("Draft discarded", ToastKind::Info);
         if email.uid != 0 && self.worker.is_some() {
             self.changes.gone.insert((Folder::Drafts, email.uid));
             self.submit(Change::DeleteDraft { uid: email.uid }, Undo::DeleteDraft { email });
@@ -296,7 +296,7 @@ impl App {
                     }
                 }
             }
-            Undo::Send { draft, .. } => self.toast(format!("Enviado: {}", draft.subject_or_default()), ToastKind::Success),
+            Undo::Send { draft, .. } => self.toast(format!("Sent: {}", draft.subject_or_default()), ToastKind::Success),
             Undo::SaveDraft { id, .. } => {
                 self.changes.moving.remove(&id);
                 if let Some(i) = self.index_of(id) {
@@ -308,7 +308,7 @@ impl App {
                         a.part = vec![n as u32 + 2];
                     }
                 }
-                self.toast("Borrador guardado", ToastKind::Success);
+                self.toast("Draft saved", ToastKind::Success);
             }
             Undo::DeleteDraft { .. } => {}
         }
@@ -316,18 +316,18 @@ impl App {
 
     fn revert(&mut self, undo: Undo, why: &str) {
         let what = match &undo {
-            Undo::Mark { mark: Mark::Seen, on: true, .. } => "marcar como leído",
-            Undo::Mark { mark: Mark::Seen, on: false, .. } => "marcar como no leído",
-            Undo::Mark { mark: Mark::Flagged, on: true, .. } => "destacar",
-            Undo::Mark { mark: Mark::Flagged, on: false, .. } => "quitar el destacado",
-            Undo::Move { to: Folder::Archive, .. } => "archivar",
-            Undo::Move { to: Folder::Trash, .. } => "mover a la papelera",
-            Undo::Move { .. } => "mover",
-            Undo::Send { .. } => "enviar",
-            Undo::SaveDraft { .. } => "guardar el borrador",
-            Undo::DeleteDraft { .. } => "descartar el borrador",
+            Undo::Mark { mark: Mark::Seen, on: true, .. } => "mark as read",
+            Undo::Mark { mark: Mark::Seen, on: false, .. } => "mark as unread",
+            Undo::Mark { mark: Mark::Flagged, on: true, .. } => "star",
+            Undo::Mark { mark: Mark::Flagged, on: false, .. } => "remove the star",
+            Undo::Move { to: Folder::Archive, .. } => "archive",
+            Undo::Move { to: Folder::Trash, .. } => "move to trash",
+            Undo::Move { .. } => "move",
+            Undo::Send { .. } => "send",
+            Undo::SaveDraft { .. } => "save the draft",
+            Undo::DeleteDraft { .. } => "discard the draft",
         };
-        self.toast(format!("No se pudo {what}: {why}"), ToastKind::Warning);
+        self.toast(format!("Couldn't {what}: {why}"), ToastKind::Warning);
         match undo {
             Undo::Mark { ids, mark, on } => {
                 for id in ids {
@@ -476,7 +476,7 @@ mod tests {
         assert!(!app.emails[0].unread);
         settled(&mut app);
         assert!(app.emails[0].unread, "volvió a no leído");
-        assert!(toast(&app).starts_with("No se pudo marcar como leído: "), "{}", toast(&app));
+        assert!(toast(&app).starts_with("Couldn't mark as read: "), "{}", toast(&app));
         app.shutdown();
     }
 
@@ -510,7 +510,7 @@ mod tests {
         settled(&mut app);
         let e = by_uid(&app, MockBackend::MISSING_UID);
         assert_eq!(e.folder, Folder::Inbox);
-        assert!(toast(&app).starts_with("No se pudo mover a la papelera: "), "{}", toast(&app));
+        assert!(toast(&app).starts_with("Couldn't move to trash: "), "{}", toast(&app));
         // La selección sigue en el mismo correo aunque haya vuelto otro por encima.
         assert_eq!(app.current().unwrap().uid, 6);
         app.shutdown();
@@ -523,7 +523,7 @@ mod tests {
         app.sidebar_idx = app.sidebar.iter().position(|&s| s == SidebarItem::Folder(Folder::Trash)).unwrap();
         press(&mut app, KeyCode::Char('d'));
         assert_eq!(app.changes.in_flight(), 0);
-        assert_eq!(toast(&app), "Ya está en Papelera");
+        assert_eq!(toast(&app), "Already in Trash");
         app.shutdown();
     }
 
@@ -547,9 +547,9 @@ mod tests {
         let mut app = app_with(vec![email(5, 1)]);
         send_now(&mut app, "ana@x.com");
         assert!(app.emails.iter().any(|e| e.folder == Folder::Sent && e.subject == "Hola"));
-        assert_eq!(toast(&app), "Enviando…");
+        assert_eq!(toast(&app), "Sending…");
         settled(&mut app);
-        assert_eq!(toast(&app), "Enviado: Hola");
+        assert_eq!(toast(&app), "Sent: Hola");
         app.shutdown();
     }
 
@@ -559,7 +559,7 @@ mod tests {
         send_now(&mut app, MockBackend::BOUNCES);
         settled(&mut app);
         assert!(!app.emails.iter().any(|e| e.folder == Folder::Sent), "la copia local se quitó");
-        assert!(toast(&app).starts_with("No se pudo enviar: "), "{}", toast(&app));
+        assert!(toast(&app).starts_with("Couldn't send: "), "{}", toast(&app));
         app.tick();
         match &app.overlay {
             Overlay::Compose(d) => assert_eq!((d.to.as_str(), d.subject.as_str()), (MockBackend::BOUNCES, "Hola")),
@@ -576,7 +576,7 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(app.pending.is_none());
         assert!(matches!(app.overlay, Overlay::Compose(_)));
-        assert_eq!(toast(&app), "«no es correo» no es una dirección válida");
+        assert_eq!(toast(&app), "“no es correo” isn't a valid address");
         app.shutdown();
     }
 
@@ -599,7 +599,7 @@ mod tests {
         // El worker no llega a contestar: la conexión se cae antes.
         app.fail_pending("se perdió la conexión");
         assert!(!app.emails[0].starred);
-        assert_eq!(toast(&app), "No se pudo destacar: se perdió la conexión");
+        assert_eq!(toast(&app), "Couldn't star: se perdió la conexión");
         assert_eq!(app.changes.in_flight(), 0);
         app.shutdown();
     }
@@ -668,17 +668,17 @@ mod tests {
         let s = compose(&app);
         assert_eq!((s.kind, s.subject.as_str(), s.to.as_str()), (ComposeKind::Forward, "Fwd: Asunto 5", ""));
         let quoted = s.quoted.as_deref().unwrap();
-        assert!(quoted.starts_with("---------- Mensaje reenviado ----------\nDe: Remitente 5 <r5@x.com>\n"), "{quoted}");
-        assert!(quoted.contains("Asunto: Asunto 5") && quoted.ends_with("\n\nhola"), "{quoted}");
+        assert!(quoted.starts_with("---------- Forwarded message ----------\nFrom: Remitente 5 <r5@x.com>\n"), "{quoted}");
+        assert!(quoted.contains("Subject: Asunto 5") && quoted.ends_with("\n\nhola"), "{quoted}");
         assert_eq!(s.attachments[0].source, Source::Part { folder: Folder::Inbox, uid: 5, part: vec![2] });
 
         write(&mut app, "ana@x.com");
         send_open(&mut app);
         let sent = in_folder(&app, Folder::Sent);
         assert_eq!(sent[0].attachments.len(), 1, "la copia en Enviados lleva el adjunto");
-        assert_eq!(toast(&app), "Enviando con los adjuntos…");
+        assert_eq!(toast(&app), "Sending with attachments…");
         settled(&mut app);
-        assert_eq!(toast(&app), "Enviado: Fwd: Asunto 5");
+        assert_eq!(toast(&app), "Sent: Fwd: Asunto 5");
         app.shutdown();
     }
 
@@ -690,7 +690,7 @@ mod tests {
         send_open(&mut app);
         settled(&mut app);
         assert!(in_folder(&app, Folder::Sent).is_empty());
-        assert!(toast(&app).starts_with("No se pudo enviar: "), "{}", toast(&app));
+        assert!(toast(&app).starts_with("Couldn't send: "), "{}", toast(&app));
         app.tick();
         assert_eq!(compose(&app).attachments.len(), 1, "el reenvío vuelve con su adjunto");
         app.shutdown();
@@ -701,7 +701,7 @@ mod tests {
         let mut app = app_with(vec![with_attachment(email(0, 1))]);
         press(&mut app, KeyCode::Char('f'));
         assert!(compose(&app).attachments.is_empty());
-        assert_eq!(toast(&app), "Un adjunto no se puede reenviar: el correo aún no está en el servidor");
+        assert_eq!(toast(&app), "One attachment can't be forwarded: the email isn't on the server yet");
         app.shutdown();
     }
 
@@ -717,20 +717,20 @@ mod tests {
         let s = compose(&app);
         assert!(s.picking.is_none() && s.dirty);
         assert_eq!(s.attachments[0].source, Source::File(file.canonicalize().unwrap()));
-        assert!(toast(&app).starts_with("Adjuntado: "), "{}", toast(&app));
+        assert!(toast(&app).starts_with("Attached: "), "{}", toast(&app));
 
         // Una ruta que no existe se avisa y se puede corregir.
         ctrl(&mut app, 'a');
         write(&mut app, "/no/existe.pdf");
         press(&mut app, KeyCode::Enter);
-        assert_eq!(toast(&app), "No existe «/no/existe.pdf»");
+        assert_eq!(toast(&app), "“/no/existe.pdf” doesn't exist");
         assert!(compose(&app).picking.is_some());
         press(&mut app, KeyCode::Esc);
         assert!(compose(&app).picking.is_none(), "esc solo cancela el adjunto, no cierra la ventana");
 
         send_open(&mut app);
         settled(&mut app);
-        assert_eq!(toast(&app), "Enviado: (sin asunto)");
+        assert_eq!(toast(&app), "Sent: (no subject)");
         std::fs::remove_file(file).unwrap();
         app.shutdown();
     }
@@ -747,7 +747,7 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         send_open(&mut app);
         settled(&mut app);
-        assert!(toast(&app).contains("no se pudo leer"), "{}", toast(&app));
+        assert!(toast(&app).contains("couldn't read"), "{}", toast(&app));
         app.tick();
         assert_eq!(compose(&app).attachments.len(), 1);
         app.shutdown();
@@ -759,7 +759,7 @@ mod tests {
         press(&mut app, KeyCode::Char('f'));
         ctrl(&mut app, 'x');
         assert!(compose(&app).attachments.is_empty());
-        assert_eq!(toast(&app), "Adjunto quitado: plano.pdf");
+        assert_eq!(toast(&app), "Attachment removed: plano.pdf");
         app.shutdown();
     }
 
@@ -778,7 +778,7 @@ mod tests {
         assert_eq!((draft.subject.as_str(), draft.uid), ("Plan", 0), "se ve ya; el uid, cuando conteste el servidor");
         assert!(app.changes.is_moving(draft.id));
         settled(&mut app);
-        assert_eq!(toast(&app), "Borrador guardado");
+        assert_eq!(toast(&app), "Draft saved");
         let first_uid = in_folder(&app, Folder::Drafts)[0].uid;
         assert!(first_uid >= MockBackend::FIRST_DRAFT_UID);
 
@@ -804,7 +804,7 @@ mod tests {
         assert!(in_folder(&app, Folder::Drafts).is_empty());
         assert_eq!(in_folder(&app, Folder::Sent)[0].subject, "Plan");
         settled(&mut app);
-        assert_eq!(toast(&app), "Enviado: Plan");
+        assert_eq!(toast(&app), "Sent: Plan");
         app.shutdown();
     }
 
@@ -834,7 +834,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         settled(&mut app);
         assert!(in_folder(&app, Folder::Drafts).is_empty());
-        assert!(toast(&app).starts_with("No se pudo guardar el borrador: "), "{}", toast(&app));
+        assert!(toast(&app).starts_with("Couldn't save the draft: "), "{}", toast(&app));
         app.tick();
         let s = compose(&app);
         assert_eq!(s.to, MockBackend::BOUNCES);
@@ -853,7 +853,7 @@ mod tests {
 
         press(&mut app, KeyCode::Enter);
         ctrl(&mut app, 'd');
-        assert_eq!(toast(&app), "Borrador descartado");
+        assert_eq!(toast(&app), "Draft discarded");
         assert_eq!(in_folder(&app, Folder::Drafts).len(), 1);
         settled(&mut app);
         assert_eq!(in_folder(&app, Folder::Drafts)[0].uid, MockBackend::MISSING_UID);
@@ -863,7 +863,7 @@ mod tests {
         assert!(in_folder(&app, Folder::Drafts).is_empty());
         settled(&mut app);
         assert_eq!(in_folder(&app, Folder::Drafts).len(), 1, "volvió");
-        assert!(toast(&app).starts_with("No se pudo descartar el borrador: "), "{}", toast(&app));
+        assert!(toast(&app).starts_with("Couldn't discard the draft: "), "{}", toast(&app));
         app.shutdown();
     }
 

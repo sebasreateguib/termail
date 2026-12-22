@@ -344,7 +344,7 @@ impl App {
                 }
                 let star = !app.emails[i].starred;
                 app.set_mark(i, Mark::Flagged, star);
-                app.toast(if star { "Destacado ★" } else { "Ya no está destacado" }, ToastKind::Info);
+                app.toast(if star { "Starred ★" } else { "Star removed" }, ToastKind::Info);
             }),
             KeyCode::Char('u') => self.with_current(|app, i| {
                 if app.busy(i) {
@@ -352,11 +352,11 @@ impl App {
                 }
                 let read = app.emails[i].unread;
                 app.set_mark(i, Mark::Seen, read);
-                app.toast(if read { "Marcado como leído" } else { "Marcado como no leído" }, ToastKind::Info);
+                app.toast(if read { "Marked as read" } else { "Marked as unread" }, ToastKind::Info);
             }),
-            KeyCode::Char('e') => self.move_current(Folder::Archive, "Archivado"),
+            KeyCode::Char('e') => self.move_current(Folder::Archive, "Archived"),
             KeyCode::Char('d') | KeyCode::Char('#') => {
-                self.move_current(Folder::Trash, "Movido a la papelera")
+                self.move_current(Folder::Trash, "Moved to trash")
             }
 
             // Filtro de remitentes nuevos.
@@ -448,7 +448,7 @@ impl App {
     fn move_current(&mut self, folder: Folder, message: &str) {
         self.with_current(|app, i| {
             if app.emails[i].folder == folder {
-                app.toast(format!("Ya está en {}", folder.name()), ToastKind::Info);
+                app.toast(format!("Already in {}", folder.name()), ToastKind::Info);
             } else if app.move_emails(&[i], folder) > 0 {
                 app.toast(message, ToastKind::Info);
             }
@@ -469,9 +469,9 @@ impl App {
                 return;
             }
             if accept {
-                app.toast(format!("{name} ahora llega a tu bandeja"), ToastKind::Success);
+                app.toast(format!("{name} now reaches your inbox"), ToastKind::Success);
             } else {
-                app.toast(format!("{name} bloqueado: no volverás a verlo"), ToastKind::Warning);
+                app.toast(format!("{name} blocked: you won't see them again"), ToastKind::Warning);
             }
         });
     }
@@ -558,7 +558,7 @@ impl App {
     /// Abre un correo concreto: selecciona su carpeta y lo muestra.
     fn jump_to(&mut self, id: u64) {
         let Some(email) = self.emails.iter().position(|e| e.id == id) else {
-            self.toast("Ese correo ya no está", ToastKind::Info);
+            self.toast("That email is no longer there", ToastKind::Info);
             return;
         };
         let e = &self.emails[email];
@@ -573,7 +573,7 @@ impl App {
     fn undo_send(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.overlay = Overlay::Compose(pending.draft);
-            self.toast("Envío cancelado", ToastKind::Warning);
+            self.toast("Sending canceled", ToastKind::Warning);
         }
     }
 
@@ -616,7 +616,7 @@ impl App {
         if self.worker.is_some() {
             self.send_draft(id, draft, draft_copy);
         } else {
-            self.toast(format!("Enviado: {subject}"), ToastKind::Success);
+            self.toast(format!("Sent: {subject}"), ToastKind::Success);
         }
     }
 }

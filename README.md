@@ -141,6 +141,8 @@ enum Auth {
 
 ---
 
+La interfaz está en inglés; los correos se muestran tal como llegan.
+
 ## Iniciar sesión
 
 ```sh
@@ -151,15 +153,15 @@ cargo run -- folders              # las carpetas del servidor y cuál es cuál e
 
 `login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
 
-Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «guardando en el servidor…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría.
+Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «saving to the server…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría.
 
 ### Pestañas de la bandeja
 
-La bandeja se reparte como en la web de Gmail, y se abre en **Principal**. Con `1`, `2`, `3` y `4` se salta a Principal, Promociones, Social y Notificaciones.
+La bandeja se reparte como en la web de Gmail, y se abre en **Primary** (Principal). Con `1`, `2`, `3` y `4` se salta a Primary, Promotions, Social y Updates (Notificaciones).
 
 - La clasificación es la de Gmail: termail solo la lee. Si mueves un correo de pestaña en la web, aquí también cambia.
-- «Sin leer» y «hoy» cuentan solo Principal y los remitentes nuevos.
-- Lo que aún no tiene pestaña sale en Principal. A un correo recién llegado le puede pasar durante un momento, hasta la siguiente revisión.
+- «unread» y «today» cuentan solo Primary y los remitentes nuevos.
+- Lo que aún no tiene pestaña sale en Primary. A un correo recién llegado le puede pasar durante un momento, hasta la siguiente revisión.
 
 ### Actualización automática
 
@@ -170,14 +172,14 @@ termail se entera solo de lo que pasa fuera: correos nuevos, leídos, destacados
 - **`R`** revisa en el momento.
 - **Si se cae la conexión,** la cabecera lo dice y termail sigue intentándolo. Lo cargado se queda a la vista.
 
-En Gmail, «Archivo» solo muestra lo que archivaste desde termail en esta sesión, y no se revisa.
+En Gmail, «Archive» solo muestra lo que archivaste desde termail en esta sesión, y no se revisa.
 
 ### Redactar
 
 | Tecla | Qué hace |
 |---|---|
 | `c` / `r` / `f` | Redactar, responder (en el mismo hilo) y reenviar |
-| `enter` en Borradores | Seguir escribiendo un borrador |
+| `enter` en Drafts | Seguir escribiendo un borrador |
 | `ctrl+a` | Adjuntar un archivo: escribe la ruta o arrástralo a la terminal (`tab` completa, como en la shell) |
 | `ctrl+x` | Quitar el último adjunto |
 | `ctrl+s` | Enviar (con 5 segundos para deshacer con `z`) |

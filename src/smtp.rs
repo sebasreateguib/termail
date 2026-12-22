@@ -24,10 +24,10 @@ pub fn recipients(to: &str) -> Result<Vec<Mailbox>, String> {
         .split([',', ';'])
         .map(str::trim)
         .filter(|a| !a.is_empty())
-        .map(|a| a.parse::<Mailbox>().map_err(|_| format!("«{a}» no es una dirección válida")))
+        .map(|a| a.parse::<Mailbox>().map_err(|_| format!("“{a}” isn't a valid address")))
         .collect::<Result<_, _>>()?;
     if list.is_empty() {
-        return Err("falta el destinatario".into());
+        return Err("the recipient is missing".into());
     }
     Ok(list)
 }
@@ -64,7 +64,7 @@ pub fn new_message_id(from: &str) -> String {
 ///
 /// Un borrador puede no tener destinatario todavía (`draft`).
 pub fn build(from: &str, m: &Outgoing, files: Vec<Payload>, message_id: Option<&str>, draft: bool) -> Result<Message, String> {
-    let from: Mailbox = from.parse().map_err(|_| format!("«{from}» no es una dirección válida"))?;
+    let from: Mailbox = from.parse().map_err(|_| format!("“{from}” isn't a valid address"))?;
     let mut builder = Message::builder().from(from.clone()).subject(m.subject.trim());
     // Un borrador se guarda aunque falte el destinatario o esté a medio escribir:
     // se quedan las direcciones que ya son válidas.
@@ -121,8 +121,8 @@ mod tests {
     fn recipients_are_split_and_checked() {
         let r = recipients(" ana@x.com, Luis Pérez <luis@y.pe>; ").unwrap();
         assert_eq!(r.iter().map(|m| m.email.to_string()).collect::<Vec<_>>(), vec!["ana@x.com", "luis@y.pe"]);
-        assert_eq!(recipients(" , ").unwrap_err(), "falta el destinatario");
-        assert_eq!(recipients("ana@x.com, no es correo").unwrap_err(), "«no es correo» no es una dirección válida");
+        assert_eq!(recipients(" , ").unwrap_err(), "the recipient is missing");
+        assert_eq!(recipients("ana@x.com, no es correo").unwrap_err(), "“no es correo” isn't a valid address");
     }
 
     #[test]
