@@ -4,13 +4,14 @@
 //! [`crate::model`]. Que detrás haya IMAP, la Gmail API o datos de prueba no
 //! le importa.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
 use jiff::ZonedDateTime;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::{Account, Block, Email, Folder};
+use crate::model::{Account, Block, Email, Folder, Tab};
 
 #[derive(Debug)]
 pub struct BackendError(pub String);
@@ -87,15 +88,14 @@ pub trait MailBackend {
     /// Las carpetas de termail que existen en esta cuenta, en el orden en que
     /// conviene cargarlas (la bandeja de entrada primero).
     async fn folders(&self) -> Result<Vec<Folder>>;
-    /// Correos de una carpeta, del más reciente al más antiguo: se saltan los `skip`
-    /// primeros (los ya cargados) y se devuelven hasta `take`.
-    async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page>;
-    /// El texto entero de un mensaje (`emails` puede traer solo el principio).
+    /// El texto entero de un mensaje (`emails_by_uid` puede traer solo el principio).
     async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text>;
-    /// Qué mensajes hay ahora en una carpeta y con qué marcas, sin descargarlos: los
-    /// `limit` más recientes y, si `oldest` es más antiguo, todos desde ese uid.
-    async fn state(&self, folder: Folder, limit: u32, oldest: Option<u32>) -> Result<FolderState>;
+    /// Qué mensajes conviene tener de una carpeta (unos `limit`, los más recientes; en la
+    /// bandeja se reparten entre las pestañas) y, además, cuáles de `known` siguen en
+    /// ella. Con sus marcas, pero sin descargarlos.
+    async fn state(&self, folder: Folder, limit: u32, known: &[u32]) -> Result<FolderState>;
     /// Los correos de una carpeta con esos uid. Los que ya no existan no vienen.
+    /// La pestaña no la traen: la dice `state`.
     async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> Result<Vec<Email>>;
     /// Vigila la bandeja en segundo plano y avisa por `news` cada vez que algo cambia
     /// en ella. Puede avisar de más. Si la fuente no sabe avisar, no hace nada.
@@ -116,28 +116,20 @@ pub trait MailBackend {
     async fn close(self);
 }
 
-#[derive(Debug)]
-pub struct Page {
-    pub emails: Vec<Email>,
-    /// Cuántos correos hay en total en la carpeta.
-    pub total: u32,
-}
-
 /// Las marcas de un mensaje en el servidor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MessageState {
     pub uid: u32,
     pub unread: bool,
     pub starred: bool,
+    /// Solo cuenta en la bandeja de entrada.
+    pub tab: Tab,
 }
 
 /// Una foto de una carpeta del servidor.
 #[derive(Clone, Debug)]
 pub struct FolderState {
     pub messages: Vec<MessageState>,
-    /// `messages` tiene todos los que hay con este uid o uno mayor: si falta alguno, es
-    /// que ya no está en la carpeta. De los anteriores no se sabe nada.
-    pub floor: u32,
     /// Cuántos correos hay en total en la carpeta.
     pub total: u32,
 }
@@ -167,23 +159,25 @@ pub struct Mailbox {
 }
 
 pub async fn load(backend: &impl MailBackend) -> Result<Mailbox> {
-    const PAGE: u32 = 100;
     let account = backend.account().await?;
     let overview = backend.overview().await?;
     let mut emails = Vec::new();
     for folder in backend.folders().await? {
-        let mut skip = 0;
-        loop {
-            let page = backend.emails(folder, skip, PAGE).await?;
-            let got = page.emails.len() as u32;
-            emails.extend(page.emails);
-            skip += got;
-            if got == 0 || skip >= page.total {
-                break;
-            }
-        }
+        let state = backend.state(folder, u32::MAX, &[]).await?;
+        let uids: Vec<u32> = state.messages.iter().map(|m| m.uid).collect();
+        let mut loaded = backend.emails_by_uid(folder, &uids).await?;
+        set_tabs(&mut loaded, &state.messages);
+        emails.extend(loaded);
     }
     Ok(Mailbox { account, emails, overview })
+}
+
+/// Pone a cada correo la pestaña que dice el servidor.
+pub fn set_tabs(emails: &mut [Email], messages: &[MessageState]) {
+    let tabs: HashMap<u32, Tab> = messages.iter().map(|m| (m.uid, m.tab)).collect();
+    for e in emails {
+        e.tab = tabs.get(&e.uid).copied().unwrap_or_default();
+    }
 }
 
 /// Carga desde código síncrono (la interfaz con datos de prueba y sus pruebas).

@@ -11,7 +11,7 @@ use crate::app::{App, Overlay, PendingSend, ToastKind};
 use crate::backend::{Attached, Outgoing, Source};
 use crate::dates;
 use crate::mime::human_size;
-use crate::model::{Attachment, Block, Email, Folder};
+use crate::model::{Attachment, Block, Email, Folder, Tab};
 use crate::smtp::MAX_ATTACHMENTS;
 use crate::sync::TextNote;
 
@@ -474,6 +474,7 @@ pub fn draft_email(id: u64, state: &ComposeState, app: &App) -> Email {
         unread: false,
         starred: false,
         labels: vec![],
+        tab: Tab::Primary,
         attachments: state.local_attachments(),
         body: if body.trim().is_empty() { vec![Block::Text("(sin texto)".into())] } else { blocks },
         partial: None,

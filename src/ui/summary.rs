@@ -29,8 +29,8 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     // ── Contadores ──────────────────────────────────────────────────────
     let unread = app.total_unread();
     let screener = app.unread_in(SidebarItem::Folder(Folder::Screener));
-    let today = app.received_today(&[Folder::Inbox, Folder::Screener]);
-    let sent = app.received_today(&[Folder::Sent]);
+    let today = app.received_today();
+    let sent = app.sent_today();
 
     let groups: Vec<Vec<Span>> = [
         (unread, "sin leer", PEACH),

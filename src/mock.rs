@@ -7,7 +7,7 @@ use jiff::civil::date;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 
-use crate::backend::{BackendError, FolderState, MailBackend, Mark, Outgoing, Overview, Page, Result, Source, Text};
+use crate::backend::{BackendError, FolderState, MailBackend, Mark, MessageState, Outgoing, Overview, Result, Source, Text};
 use crate::model::*;
 use crate::theme;
 
@@ -55,6 +55,7 @@ fn mail(
         unread,
         starred: false,
         labels: vec![],
+        tab: Tab::Primary,
         attachments: vec![],
         body,
         partial: None,
@@ -411,6 +412,21 @@ pub fn emails() -> Vec<Email> {
     v
 }
 
+/// Los correos de prueba con su uid (los más recientes, el mayor) y su pestaña.
+fn numbered() -> Vec<Email> {
+    let mut all = emails();
+    all.sort_by_key(|e| e.received_at);
+    for (n, e) in all.iter_mut().enumerate() {
+        e.uid = n as u32 + 1;
+        e.tab = match e.addr.rsplit_once('@').map_or("", |(_, domain)| domain) {
+            "nimbus.pe" | "viajescondor.pe" | "oxidado.dev" | "cafedev.io" => Tab::Promotions,
+            "forja.dev" | "bancoandino.pe" => Tab::Updates,
+            _ => Tab::Primary,
+        };
+    }
+    all
+}
+
 /// Datos de prueba servidos como si fueran un backend real.
 ///
 /// Los cambios (marcas, mover, enviar) no se guardan en ningún sitio, pero contestan
@@ -464,26 +480,20 @@ impl MailBackend for MockBackend {
         Ok(vec![Folder::Inbox, Folder::Screener, Folder::Sent, Folder::Drafts, Folder::Archive])
     }
 
-    async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page> {
-        let mut all: Vec<Email> = emails().into_iter().filter(|e| e.folder == folder).collect();
-        all.sort_by_key(|e| std::cmp::Reverse(e.received_at));
-        let total = all.len() as u32;
-        let emails = all.into_iter().skip(skip as usize).take(take as usize).collect();
-        Ok(Page { emails, total })
-    }
-
     async fn full_text(&self, _folder: Folder, _uid: u32) -> Result<Text> {
         Err(BackendError("los datos de prueba no tienen texto completo".into()))
     }
 
-    async fn state(&self, folder: Folder, _limit: u32, _oldest: Option<u32>) -> Result<FolderState> {
-        // Los correos de prueba no tienen uid: no hay nada que comparar.
-        let total = emails().iter().filter(|e| e.folder == folder).count() as u32;
-        Ok(FolderState { messages: vec![], floor: u32::MAX, total })
+    async fn state(&self, folder: Folder, limit: u32, _known: &[u32]) -> Result<FolderState> {
+        let mut all: Vec<Email> = numbered().into_iter().filter(|e| e.folder == folder).collect();
+        let total = all.len() as u32;
+        all.sort_by_key(|e| std::cmp::Reverse(e.uid));
+        let messages = all.iter().take(limit as usize).map(|e| MessageState { uid: e.uid, unread: e.unread, starred: e.starred, tab: e.tab }).collect();
+        Ok(FolderState { messages, total })
     }
 
-    async fn emails_by_uid(&self, _folder: Folder, _uids: &[u32]) -> Result<Vec<Email>> {
-        Ok(vec![])
+    async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> Result<Vec<Email>> {
+        Ok(numbered().into_iter().filter(|e| e.folder == folder && uids.contains(&e.uid)).collect())
     }
 
     fn watch(&self, _news: tokio::sync::mpsc::UnboundedSender<()>) {}

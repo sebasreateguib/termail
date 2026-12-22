@@ -40,7 +40,7 @@ fn setup(scene: &str) -> App {
         "empty" => {
             // La carpeta Spam está vacía.
             app.focus = Focus::Sidebar;
-            for _ in 0..6 {
+            for _ in 0..9 {
                 press(&mut app, KeyCode::Char('j'));
             }
         }
@@ -49,13 +49,14 @@ fn setup(scene: &str) -> App {
             press(&mut app, KeyCode::Enter);
         }
         "newsletter" => {
-            press(&mut app, KeyCode::Char('j'));
-            press(&mut app, KeyCode::Char('j'));
+            press(&mut app, KeyCode::Char('2'));
             press(&mut app, KeyCode::Enter);
         }
         "screener" => {
             app.focus = Focus::Sidebar;
-            press(&mut app, KeyCode::Char('j'));
+            for _ in 0..4 {
+                press(&mut app, KeyCode::Char('j'));
+            }
             press(&mut app, KeyCode::Enter);
         }
         "search" => {

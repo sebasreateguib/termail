@@ -384,7 +384,7 @@ mod tests {
     use crate::app::{App, Focus, Overlay, SidebarItem};
     use crate::backend::{Mailbox, Overview};
     use crate::mock::MockBackend;
-    use crate::model::{Account, Block, Email, Folder};
+    use crate::model::{Account, Block, Email, Folder, Tab};
     use crate::sync::Phase;
     use crate::worker::{self, Plan};
 
@@ -402,6 +402,7 @@ mod tests {
             unread: true,
             starred: false,
             labels: vec![],
+            tab: Tab::Primary,
             attachments: vec![],
             body: vec![Block::Text("hola".into())],
             partial: None,

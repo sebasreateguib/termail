@@ -127,10 +127,11 @@ enum Auth {
 
 ## Hoja de ruta
 
-- [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Con Gmail. La interfaz sale en cuanto llegan los 50 correos más recientes de la bandeja; el resto (hasta 200 en la bandeja y 30 por carpeta) se descarga en segundo plano, y el texto completo de un correo largo se pide al abrirlo.)*
+- [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Con Gmail. La interfaz sale en cuanto llegan los 50 correos más recientes de Principal; el resto (100 de Principal, 50 de cada una de las otras pestañas y 30 por carpeta) se descarga en segundo plano, y el texto completo de un correo largo se pide al abrirlo.)*
 - [x] **Acciones sincronizadas:** leído/no leído, destacar, archivar y papelera se guardan en Gmail.
 - [x] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos, y borradores guardados en el servidor.
 - [x] **Actualización automática:** los correos nuevos y lo que haces en la web o el móvil aparecen solos.
+- [x] **Pestañas de Gmail:** Principal, Promociones, Social y Notificaciones, como en la web.
 - [ ] **Fase 2, búsqueda:** caché en SQLite y búsqueda instantánea.
 - [ ] **Fase 3, ordenar la bandeja:** filtro de remitentes nuevos, deshacer envío.
 - [ ] **Fase 4, visor:** imágenes, GIFs animados y visor de HTML.
@@ -151,6 +152,14 @@ cargo run -- folders              # las carpetas del servidor y cuál es cuál e
 `login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
 
 Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «guardando en el servidor…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría.
+
+### Pestañas de la bandeja
+
+La bandeja se reparte como en la web de Gmail, y se abre en **Principal**. Con `1`, `2`, `3` y `4` se salta a Principal, Promociones, Social y Notificaciones.
+
+- La clasificación es la de Gmail: termail solo la lee. Si mueves un correo de pestaña en la web, aquí también cambia.
+- «Sin leer» y «hoy» cuentan solo Principal y los remitentes nuevos.
+- Lo que aún no tiene pestaña sale en Principal. A un correo recién llegado le puede pasar durante un momento, hasta la siguiente revisión.
 
 ### Actualización automática
 

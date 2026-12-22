@@ -59,6 +59,30 @@ impl Folder {
     }
 }
 
+/// Las pestañas en que se reparte la bandeja de entrada. Las decide Gmail. El orden es
+/// el de la interfaz y el de la descarga.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub enum Tab {
+    #[default]
+    Primary,
+    Promotions,
+    Social,
+    Updates,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Primary, Tab::Promotions, Tab::Social, Tab::Updates];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tab::Primary => "Principal",
+            Tab::Promotions => "Promociones",
+            Tab::Social => "Social",
+            Tab::Updates => "Notificaciones",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Label {
     Work,
@@ -147,7 +171,9 @@ pub struct Email {
     /// interfaz (los backends dejan 0): no cambia aunque el correo cambie de carpeta.
     pub id: u64,
     pub folder: Folder,
-    /// Identificador del mensaje en su carpeta del servidor (0 en los datos de prueba).
+    /// En qué pestaña está, si está en la bandeja de entrada.
+    pub tab: Tab,
+    /// Identificador del mensaje en su carpeta del servidor (0 si aún no se sabe).
     pub uid: u32,
     /// Nombre y dirección de quien escribe. En Enviados y Borradores, de a quien
     /// se escribe (así se muestran en la lista).

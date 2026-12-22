@@ -11,7 +11,7 @@ use crate::backend::{Mailbox, Mark};
 use crate::changes::Changes;
 use crate::dates;
 pub use crate::compose::{ComposeField, ComposeState};
-use crate::model::{Account, Block, Email, Folder, Label};
+use crate::model::{Account, Block, Email, Folder, Label, Tab};
 use crate::sync::{FullTexts, Sync};
 use crate::worker::Worker;
 
@@ -31,6 +31,8 @@ pub enum Focus {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SidebarItem {
+    /// Una pestaña de la bandeja de entrada.
+    Tab(Tab),
     Folder(Folder),
     Label(Label),
 }
@@ -123,9 +125,11 @@ impl App {
         }
         let last_email_id = emails.len() as u64;
         // Solo se muestran las etiquetas que tienen algún correo.
-        let sidebar = Folder::ALL
+        // La bandeja de entrada sale repartida en sus pestañas.
+        let sidebar = Tab::ALL
             .iter()
-            .map(|&f| SidebarItem::Folder(f))
+            .map(|&t| SidebarItem::Tab(t))
+            .chain(Folder::ALL.iter().filter(|&&f| f != Folder::Inbox).map(|&f| SidebarItem::Folder(f)))
             .chain(Label::ALL.iter().filter(|l| emails.iter().any(|e| e.labels.contains(l))).map(|&l| SidebarItem::Label(l)))
             .collect();
         Self {
@@ -180,6 +184,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, e)| match item {
+                SidebarItem::Tab(t) => e.folder == Folder::Inbox && e.tab == t,
                 SidebarItem::Folder(Folder::Starred) => e.starred && !hidden(e),
                 SidebarItem::Folder(f) => e.folder == f,
                 SidebarItem::Label(l) => e.labels.contains(&l) && !hidden(e),
@@ -188,12 +193,22 @@ impl App {
             .collect()
     }
 
-    /// Cuántos correos de `folder` llegaron hoy.
-    pub fn received_today(&self, in_folders: &[Folder]) -> usize {
-        self.emails
-            .iter()
-            .filter(|e| in_folders.contains(&e.folder) && dates::group(e.received_at, &self.now) == crate::model::Group::Today)
-            .count()
+    /// Los que piden atención: la pestaña Principal y los remitentes nuevos. El resto de
+    /// la bandeja (promociones, avisos) no cuenta.
+    fn needs_attention(e: &Email) -> bool {
+        matches!((e.folder, e.tab), (Folder::Inbox, Tab::Primary) | (Folder::Screener, _))
+    }
+
+    fn is_today(&self, e: &Email) -> bool {
+        dates::group(e.received_at, &self.now) == crate::model::Group::Today
+    }
+
+    pub fn received_today(&self) -> usize {
+        self.emails.iter().filter(|e| Self::needs_attention(e) && self.is_today(e)).count()
+    }
+
+    pub fn sent_today(&self) -> usize {
+        self.emails.iter().filter(|e| e.folder == Folder::Sent && self.is_today(e)).count()
     }
 
     pub fn unread_in(&self, item: SidebarItem) -> usize {
@@ -201,10 +216,7 @@ impl App {
     }
 
     pub fn total_unread(&self) -> usize {
-        self.emails
-            .iter()
-            .filter(|e| e.unread && matches!(e.folder, Folder::Inbox | Folder::Screener))
-            .count()
+        self.emails.iter().filter(|e| e.unread && Self::needs_attention(e)).count()
     }
 
     pub fn current_index(&self) -> Option<usize> {
@@ -299,6 +311,11 @@ impl App {
             KeyCode::Char('f') => self.with_current(|app, i| app.open_forward(i)),
             KeyCode::Char('z') => self.undo_send(),
             KeyCode::Char('R') => self.refresh(),
+            // Las pestañas son lo primero de la barra lateral.
+            KeyCode::Char(c @ '1'..='4') => {
+                self.focus = Focus::List;
+                self.select_sidebar(c as usize - '1' as usize);
+            }
 
             KeyCode::Tab => self.focus_next(),
             KeyCode::BackTab => self.focus_prev(),
@@ -385,14 +402,18 @@ impl App {
         }
     }
 
+    fn select_sidebar(&mut self, idx: usize) {
+        self.sidebar_idx = idx;
+        self.list_idx = 0;
+        self.list_offset = 0;
+        self.reader_scroll = 0;
+    }
+
     fn move_by(&mut self, delta: i32) {
         match self.focus {
             Focus::Sidebar => {
                 let max = self.sidebar.len() as i32 - 1;
-                self.sidebar_idx = (self.sidebar_idx as i32 + delta).clamp(0, max) as usize;
-                self.list_idx = 0;
-                self.list_offset = 0;
-                self.reader_scroll = 0;
+                self.select_sidebar((self.sidebar_idx as i32 + delta).clamp(0, max) as usize);
             }
             Focus::List => {
                 let max = self.visible().len() as i32 - 1;
@@ -540,12 +561,9 @@ impl App {
             self.toast("Ese correo ya no está", ToastKind::Info);
             return;
         };
-        let folder = self.emails[email].folder;
-        self.sidebar_idx = self
-            .sidebar
-            .iter()
-            .position(|&s| s == SidebarItem::Folder(folder))
-            .unwrap_or(0);
+        let e = &self.emails[email];
+        let place = if e.folder == Folder::Inbox { SidebarItem::Tab(e.tab) } else { SidebarItem::Folder(e.folder) };
+        self.sidebar_idx = self.sidebar.iter().position(|&s| s == place).unwrap_or(0);
         self.list_idx = self.visible().iter().position(|&i| i == email).unwrap_or(0);
         self.open_reader();
     }
@@ -583,6 +601,7 @@ impl App {
                 unread: false,
                 starred: false,
                 labels: vec![],
+                tab: Tab::Primary,
                 attachments: draft.local_attachments(),
                 body: vec![Block::Text(body)],
                 partial: None,

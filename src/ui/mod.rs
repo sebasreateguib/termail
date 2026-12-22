@@ -215,6 +215,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ("enter", "abrir carpeta"),
                 ("/", "buscar"),
                 ("c", "redactar"),
+                ("1-4", "pestañas"),
             ],
             Focus::List => {
                 let in_drafts = app.current().is_some_and(|e| e.folder == Folder::Drafts);
@@ -224,7 +225,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 } else {
                     k.extend([("e", "archivar"), ("s", "destacar")]);
                 }
-                k.extend([("/", "buscar"), ("c", "redactar")]);
+                k.extend([("/", "buscar"), ("c", "redactar"), ("1-4", "pestañas")]);
                 k
             }
             Focus::Reader => {

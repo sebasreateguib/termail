@@ -12,7 +12,7 @@ use async_imap::imap_proto::rfc4315::UidSetMember;
 use async_imap::imap_proto::{BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding, Response, ResponseCode, SectionPath, Status};
 use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::{Fetch, Flag, NameAttribute};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
@@ -21,11 +21,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::timeout;
 
-use crate::backend::{BackendError, FolderState, Mark, MailBackend, MessageState, Outgoing, Overview, Page, Result, Source, Text};
+use crate::backend::{BackendError, FolderState, Mark, MailBackend, MessageState, Outgoing, Overview, Result, Source, Text};
 use crate::credentials::Credentials;
 use crate::imap::{self, ImapSession};
 use crate::mime;
-use crate::model::{Account, Attachment, Email, Folder};
+use crate::model::{Account, Attachment, Email, Folder, Tab};
 use crate::provider::{self, Provider};
 use crate::dates;
 use crate::smtp::{self, Payload};
@@ -42,7 +42,7 @@ const NOOP_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lo que puede tardar cada consulta de la revisión periódica. Sin tope, una conexión
 /// que murió sin avisar (al suspender el equipo) la dejaría colgada.
-const STATE_TIMEOUT: Duration = Duration::from_secs(30);
+const STATE_TIMEOUT: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Cada cuánto se renueva `IDLE` si Gmail no dice nada. El estándar pide menos de 29
 /// min; con menos se nota antes que la conexión murió.
@@ -534,60 +534,84 @@ struct Item {
     part: Option<TextPart>,
 }
 
-/// Carga una página de mensajes de una carpeta (los `skip` más recientes se saltan) en dos fases:
-///
-/// 1. Cabeceras, marcas, fecha y estructura MIME de todos (barato).
-/// 2. Solo la parte de texto de cada uno (`BODY[1]`, `BODY[1.1]`…), agrupando los
-///    mensajes que tienen la misma ruta para no hacer una petición por mensaje.
-///
-/// Pedir el mensaje entero (`BODY[]`) es mucho más lento: Gmail tiene que
-/// ensamblarlo, adjuntos incluidos, aunque solo se descarguen los primeros bytes.
-async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, skip: u32, take: u32, account: &str) -> Result<Page> {
-    let mailbox = session.examine(remote).await.map_err(be)?;
-    let total = mailbox.exists;
-    if skip >= total || take == 0 {
-        return Ok(Page { emails: vec![], total });
+/// Las pestañas de la bandeja y cómo las llama la búsqueda de Gmail. Un correo puede
+/// salir en varias (casi todo lo de Principal es también «updates»): vale la primera.
+const TAB_SEARCH: [(Tab, &str); 4] = [(Tab::Primary, "primary"), (Tab::Promotions, "promotions"), (Tab::Social, "social"), (Tab::Updates, "updates")];
+/// En la bandeja se miran siempre estos últimos, tengan pestaña o no: Gmail tarda un poco
+/// en clasificar lo que acaba de llegar.
+const JUST_ARRIVED: u32 = 50;
+/// Cuántos uid se piden de una vez, para que el comando no sea demasiado largo.
+const UIDS_PER_COMMAND: usize = 200;
+
+/// La pestaña de cada correo de la carpeta abierta. Los que no salen no tienen ninguna
+/// (o son de «Foros»): la web los enseña en Principal.
+async fn search_tabs(session: &mut ImapSession) -> Result<HashMap<u32, Tab>> {
+    let mut tabs = HashMap::new();
+    for (tab, name) in TAB_SEARCH {
+        for uid in session.uid_search(format!("X-GM-RAW \"category:{name}\"")).await.map_err(be)? {
+            tabs.entry(uid).or_insert(tab);
+        }
     }
-    // Los números de secuencia crecen con la antigüedad: el más reciente es `total`.
-    let last = total - skip;
-    let first = last.saturating_sub(take - 1).max(1);
-    let fetched: Vec<_> = session.fetch(format!("{first}:{last}"), HEAD_QUERY).await.map_err(be)?.try_collect().await.map_err(be)?;
-    Ok(Page { emails: with_texts(session, &fetched, folder, account).await?, total })
+    Ok(tabs)
 }
 
-/// Las marcas de los mensajes de una carpeta (ver [`MailBackend::state`]).
-async fn fetch_state(session: &mut ImapSession, remote: &str, limit: u32, oldest: Option<u32>) -> Result<FolderState> {
-    const QUERY: &str = "(UID FLAGS)";
-    fn read(fetched: &[Fetch]) -> impl Iterator<Item = MessageState> + '_ {
-        fetched.iter().filter_map(|f| {
-            let (unread, starred) = marks(f);
-            Some(MessageState { uid: f.uid?, unread, starred })
-        })
+/// Los más recientes de cada pestaña: la mitad de `limit` de Principal, y un cuarto de
+/// cada una de las demás.
+fn newest_per_tab(tabs: &HashMap<u32, Tab>, limit: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for tab in Tab::ALL {
+        let mut uids: Vec<u32> = tabs.iter().filter(|&(_, &t)| t == tab).map(|(&u, _)| u).collect();
+        uids.sort_unstable_by_key(|&u| std::cmp::Reverse(u));
+        out.extend(uids.into_iter().take(limit as usize / if tab == Tab::Primary { 2 } else { 4 }));
     }
+    out
+}
+
+/// Qué mensajes hay en una carpeta y sus marcas (ver [`MailBackend::state`]).
+async fn fetch_state(session: &mut ImapSession, remote: &str, folder: Folder, limit: u32, known: &[u32]) -> Result<FolderState> {
+    const QUERY: &str = "(UID FLAGS)";
+    type Marks = HashMap<u32, (bool, bool)>;
+    let read = |fetched: &[Fetch], into: &mut Marks| into.extend(fetched.iter().filter_map(|f| Some((f.uid?, marks(f)))));
 
     let total = session.examine(remote).await.map_err(be)?.exists;
     if total == 0 {
-        return Ok(FolderState { messages: vec![], floor: 0, total });
+        return Ok(FolderState { messages: vec![], total });
     }
-    let first = total.saturating_sub(limit) + 1;
-    let mut messages: Vec<MessageState> = vec![];
-    if first <= total {
+    let tabs = if folder == Folder::Inbox && limit > 0 { Some(search_tabs(session).await?) } else { None };
+
+    // Los últimos, por posición: el número de secuencia más alto es el más reciente.
+    let mut found = Marks::new();
+    let last = if tabs.is_some() { limit.min(JUST_ARRIVED) } else { limit };
+    if last > 0 {
+        let first = total.saturating_sub(last - 1).max(1);
         let fetched: Vec<_> = session.fetch(format!("{first}:{total}"), QUERY).await.map_err(be)?.try_collect().await.map_err(be)?;
-        messages.extend(read(&fetched));
-        if messages.is_empty() {
+        read(&fetched, &mut found);
+        if found.is_empty() {
             // Creérselo borraría la carpeta entera de la pantalla.
             return Err(BackendError("el servidor no devolvió los mensajes de la carpeta".into()));
         }
     }
-    let mut floor = messages.iter().map(|m| m.uid).min().unwrap_or(u32::MAX);
-    if first == 1 {
-        floor = 0;
-    } else if let Some(oldest) = oldest.filter(|&o| o < floor) {
-        let fetched: Vec<_> = session.uid_fetch(range(oldest, floor - 1), QUERY).await.map_err(be)?.try_collect().await.map_err(be)?;
-        messages.extend(read(&fetched).filter(|m| (oldest..floor).contains(&m.uid)));
-        floor = oldest;
+
+    let mut wanted: HashSet<u32> = known.iter().copied().collect();
+    match &tabs {
+        Some(tabs) => {
+            wanted.extend(newest_per_tab(tabs, limit));
+            wanted.extend(found.keys().filter(|u| !tabs.contains_key(u)));
+        }
+        None => wanted.extend(found.keys()),
     }
-    Ok(FolderState { messages, floor, total })
+    let pending: Vec<u32> = wanted.iter().filter(|u| !found.contains_key(u)).copied().collect();
+    for uids in pending.chunks(UIDS_PER_COMMAND) {
+        let fetched: Vec<_> = session.uid_fetch(compress_uids(uids.to_vec()), QUERY).await.map_err(be)?.try_collect().await.map_err(be)?;
+        read(&fetched, &mut found);
+    }
+
+    let messages = found
+        .into_iter()
+        .filter(|(uid, _)| wanted.contains(uid))
+        .map(|(uid, (unread, starred))| MessageState { uid, unread, starred, tab: tabs.as_ref().and_then(|t| t.get(&uid)).copied().unwrap_or_default() })
+        .collect();
+    Ok(FolderState { messages, total })
 }
 
 /// (sin leer, destacado)
@@ -596,7 +620,14 @@ fn marks(f: &Fetch) -> (bool, bool) {
     (!flags.contains(&Flag::Seen), flags.contains(&Flag::Flagged))
 }
 
-/// Lo que se pide de cada mensaje en la primera fase.
+/// Un correo se descarga en dos fases:
+///
+/// 1. Cabeceras, marcas, fecha y estructura MIME ([`HEAD_QUERY`], barato).
+/// 2. Solo su parte de texto (`BODY[1]`, `BODY[1.1]`…), agrupando los mensajes que
+///    tienen la misma ruta para no hacer una petición por mensaje ([`with_texts`]).
+///
+/// Pedir el mensaje entero (`BODY[]`) es mucho más lento: Gmail tiene que
+/// ensamblarlo, adjuntos incluidos, aunque solo se descarguen los primeros bytes.
 const HEAD_QUERY: &str = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER])";
 
 /// La segunda fase: descarga el texto de los mensajes pedidos con [`HEAD_QUERY`] en la
@@ -670,6 +701,7 @@ async fn with_texts(session: &mut ImapSession, fetched: &[Fetch], folder: Folder
                 unread: item.unread,
                 starred: item.starred,
                 labels: vec![],
+                tab: Tab::Primary,
                 attachments: item.attachments,
                 body,
                 partial: truncated.get(&item.uid).copied(),
@@ -722,12 +754,6 @@ impl MailBackend for ImapBackend {
         Ok(wanted.into_iter().filter(|&f| self.remote_of(f).is_some()).collect())
     }
 
-    async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page> {
-        let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))?;
-        let mut c = self.session().await?;
-        fetch_page(&mut c.session, remote, folder, skip, take, &self.address).await
-    }
-
     async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text> {
         let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))?;
         let mut c = self.session().await?;
@@ -753,9 +779,9 @@ impl MailBackend for ImapBackend {
         Ok(Text { body, preview })
     }
 
-    async fn state(&self, folder: Folder, limit: u32, oldest: Option<u32>) -> Result<FolderState> {
+    async fn state(&self, folder: Folder, limit: u32, known: &[u32]) -> Result<FolderState> {
         let remote = self.location_of(folder)?;
-        self.query(STATE_TIMEOUT, async |session| fetch_state(session, remote, limit, oldest).await).await
+        self.query(STATE_TIMEOUT, async |session| fetch_state(session, remote, folder, limit, known).await).await
     }
 
     async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> Result<Vec<Email>> {
@@ -1029,6 +1055,15 @@ mod tests {
     }
 
     #[test]
+    fn each_tab_keeps_its_own_newest_emails() {
+        // Muchas promociones recientes no dejan fuera a los de Principal, más antiguos.
+        let mut tabs: HashMap<u32, Tab> = (100..200).map(|u| (u, Tab::Promotions)).collect();
+        tabs.extend([(3, Tab::Primary), (1, Tab::Primary), (2, Tab::Primary), (50, Tab::Social)]);
+        assert_eq!(newest_per_tab(&tabs, 4), vec![3, 2, 199, 50]);
+        assert_eq!(newest_per_tab(&tabs, 0), vec![]);
+    }
+
+    #[test]
     fn uid_sets_are_compressed() {
         assert_eq!(compress_uids(vec![]), "");
         assert_eq!(compress_uids(vec![5]), "5");
@@ -1132,8 +1167,8 @@ mod tests {
         (rt, backend)
     }
 
-    /// Solo lectura: la foto de cada carpeta coincide con lo que se carga, pedir por uid
-    /// devuelve los mismos correos, y la vigilancia (`IDLE`) se conecta. Imprime cifras.
+    /// Solo lectura: la foto de cada carpeta coincide con lo que se descarga, incluye los
+    /// correos antiguos que ya se tenían, y la vigilancia (`IDLE`) se conecta.
     /// `cargo test real_account_state -- --ignored --nocapture`
     #[test]
     #[ignore = "usa la cuenta real y la red (solo lectura)"]
@@ -1141,26 +1176,26 @@ mod tests {
         let (rt, backend) = real_backend();
         rt.block_on(async {
             for folder in backend.folders().await.unwrap() {
-                let page = backend.emails(folder, 0, 10).await.unwrap();
                 let t0 = Instant::now();
-                let state = backend.state(folder, 10, None).await.unwrap();
-                println!("{:<20} {:>6} en total, foto de {} en {:.1?}", folder.name(), state.total, state.messages.len(), t0.elapsed());
+                let state = backend.state(folder, 40, &[]).await.unwrap();
+                let per_tab = Tab::ALL.map(|t| state.messages.iter().filter(|m| m.tab == t).count());
+                println!("{:<20} {:>6} en total, foto de {} en {:.1?}; por pestaña: {per_tab:?}", folder.name(), state.total, state.messages.len(), t0.elapsed());
                 let sorted = |mut v: Vec<(u32, bool, bool)>| {
                     v.sort_unstable();
                     v
                 };
-                let loaded = sorted(page.emails.iter().map(|e| (e.uid, e.unread, e.starred)).collect());
-                assert_eq!(sorted(state.messages.iter().map(|m| (m.uid, m.unread, m.starred)).collect()), loaded);
+                let seen = sorted(state.messages.iter().map(|m| (m.uid, m.unread, m.starred)).collect());
+                let uids: Vec<u32> = seen.iter().map(|m| m.0).collect();
+                let loaded = backend.emails_by_uid(folder, &uids).await.unwrap();
+                assert_eq!(sorted(loaded.iter().map(|e| (e.uid, e.unread, e.starred)).collect()), seen);
 
-                // Con uno más antiguo que la ventana, la foto llega hasta él.
-                if let Some(oldest) = loaded.first().map(|m| m.0).filter(|_| loaded.len() > 5) {
-                    let wide = backend.state(folder, 5, Some(oldest)).await.unwrap();
-                    assert_eq!(sorted(wide.messages.iter().map(|m| (m.uid, m.unread, m.starred)).collect()), loaded);
+                // El más antiguo sigue en la foto aunque quede fuera de los recientes; uno
+                // que no existe, no.
+                if let Some(&oldest) = uids.first().filter(|_| uids.len() > 8) {
+                    let small = backend.state(folder, 4, &[oldest, u32::MAX - 1]).await.unwrap();
+                    assert!(small.messages.len() < uids.len() && small.messages.iter().any(|m| m.uid == oldest));
+                    assert!(small.messages.iter().all(|m| m.uid != u32::MAX - 1));
                 }
-                let some: Vec<u32> = loaded.iter().step_by(3).map(|m| m.0).collect();
-                let mut got: Vec<u32> = backend.emails_by_uid(folder, &some).await.unwrap().iter().map(|e| e.uid).collect();
-                got.sort_unstable();
-                assert_eq!(got, some);
             }
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let t0 = Instant::now();
@@ -1170,7 +1205,7 @@ mod tests {
 
             // Una sesión que quedó a medias se cambia por otra.
             backend.conn.lock().await.broken = true;
-            assert!(backend.state(Folder::Inbox, 1, None).await.is_ok());
+            assert!(backend.state(Folder::Inbox, 1, &[]).await.is_ok());
         });
         rt.block_on(backend.close());
     }
@@ -1198,15 +1233,15 @@ mod tests {
             let uid = find(&web, "INBOX", &id, true).await.expect("el mensaje de prueba está en la bandeja");
             println!("aviso: {:?} a los {:.1?}", noticed.is_ok(), t0.elapsed());
 
-            let seen = backend.state(Folder::Inbox, 20, None).await.unwrap();
+            let seen = backend.state(Folder::Inbox, 20, &[uid]).await.unwrap();
             let there = seen.messages.iter().any(|m| m.uid == uid && m.unread);
             web.set_mark(Folder::Inbox, &[uid], Mark::Flagged, true).await.unwrap();
-            let marked = backend.state(Folder::Inbox, 20, None).await.unwrap().messages.iter().any(|m| m.uid == uid && m.starred);
+            let marked = backend.state(Folder::Inbox, 20, &[uid]).await.unwrap().messages.iter().any(|m| m.uid == uid && m.starred);
             let trashed = web.move_to(Folder::Inbox, &[uid], Folder::Trash).await.unwrap()[0].1;
-            let left = !backend.state(Folder::Inbox, 20, None).await.unwrap().messages.iter().any(|m| m.uid == uid);
-            let in_trash = backend.state(Folder::Trash, 20, None).await.unwrap().messages.iter().any(|m| m.uid == trashed);
+            let left = !backend.state(Folder::Inbox, 20, &[uid]).await.unwrap().messages.iter().any(|m| m.uid == uid);
+            let in_trash = backend.state(Folder::Trash, 20, &[trashed]).await.unwrap().messages.iter().any(|m| m.uid == trashed);
             purge(&web, trashed).await;
-            let purged = !backend.state(Folder::Trash, 20, None).await.unwrap().messages.iter().any(|m| m.uid == trashed);
+            let purged = !backend.state(Folder::Trash, 20, &[trashed]).await.unwrap().messages.iter().any(|m| m.uid == trashed);
             web.close().await;
             // Las comprobaciones, al final: así el correo de prueba se borra aunque fallen.
             assert!(noticed.is_ok(), "Gmail no avisó del correo nuevo");

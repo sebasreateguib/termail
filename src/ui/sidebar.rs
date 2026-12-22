@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 
 use super::{panel, text};
 use crate::app::{App, Focus, SidebarItem};
-use crate::model::Folder;
+use crate::model::{Folder, Tab};
 use crate::sync::Phase;
 use crate::theme::*;
 
@@ -69,6 +69,14 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         let mut left = Vec::new();
         let mut right = Vec::new();
         match item {
+            SidebarItem::Tab(t) => {
+                let main = t == Tab::Primary;
+                left.push(Span::styled(format!("{}{}", if main { "" } else { "  " }, t.name()), name_style));
+                if unread > 0 {
+                    let style = if main { Style::new().fg(PEACH).add_modifier(Modifier::BOLD) } else { Style::new().fg(MUTED) };
+                    right.push(Span::styled(unread.to_string(), style));
+                }
+            }
             SidebarItem::Folder(f) => {
                 left.push(Span::styled(f.name(), name_style));
                 if unread > 0 {
@@ -77,10 +85,6 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
                         Folder::Screener => right.push(Span::styled(
                             format!(" {unread} "),
                             Style::new().fg(BG).bg(PEACH).add_modifier(Modifier::BOLD),
-                        )),
-                        Folder::Inbox => right.push(Span::styled(
-                            unread.to_string(),
-                            Style::new().fg(PEACH).add_modifier(Modifier::BOLD),
                         )),
                         _ => right.push(Span::styled(unread.to_string(), Style::new().fg(MUTED))),
                     }

@@ -9,7 +9,7 @@ use ratatui::widgets::Paragraph;
 use super::{panel, text};
 use crate::app::{App, Focus, SidebarItem};
 use crate::dates;
-use crate::model::{Folder, Group};
+use crate::model::{Folder, Group, Tab};
 use crate::theme::*;
 
 enum Row {
@@ -34,6 +34,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.focus == Focus::List;
     let view = app.current_view();
     let title = match view {
+        SidebarItem::Tab(t) => t.name(),
         SidebarItem::Folder(f) => f.name(),
         SidebarItem::Label(l) => l.name(),
     };
@@ -208,7 +209,8 @@ fn draw_empty(frame: &mut Frame, area: Rect, view: SidebarItem, loading: Option<
     let (title, subtitle) = match view {
         _ if loading.is_some() => ("Cargando…", "Descargando tus correos"),
         SidebarItem::Folder(Folder::Screener) => ("Nadie nuevo por aquí", "Los remitentes nuevos aparecerán aquí"),
-        SidebarItem::Folder(Folder::Inbox) => ("Bandeja vacía", "Todo al día. Disfruta el momento."),
+        SidebarItem::Tab(Tab::Primary) => ("Bandeja vacía", "Todo al día. Disfruta el momento."),
+        SidebarItem::Tab(_) => ("Nada por aquí", "Esta pestaña está vacía"),
         _ => ("Nada por aquí", "Esta carpeta está vacía"),
     };
     let lines = vec![

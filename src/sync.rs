@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use jiff::ZonedDateTime;
 
 use crate::app::{Focus, SPLASH_TIME, ToastKind};
-use crate::backend::{self, FolderState, MessageState};
+use crate::backend::{self, MessageState};
 use crate::model::{Account, Email, Folder};
 use crate::worker::{Event, Request, Worker};
 
@@ -178,15 +178,12 @@ impl crate::app::App {
                 self.activity = o.activity;
                 self.total_mails = o.total_mails;
             }
-            Event::Emails { folder, emails, total, target } => {
+            Event::Emails { folder, emails, target } => {
                 self.merge(emails);
                 if folder == Folder::Inbox {
                     self.sync.inbox_loaded = self.emails.iter().filter(|e| e.folder == Folder::Inbox).count() as u32;
                     self.sync.inbox_target = target;
                     self.sync.first_chunk = true;
-                    if self.total_mails == 0 {
-                        self.total_mails = total;
-                    }
                 }
             }
             Event::Done => {
@@ -194,7 +191,7 @@ impl crate::app::App {
                 self.sync.status.clear();
                 self.sync.synced_at = Some(Instant::now());
             }
-            Event::Folder { folder, state, fresh } => self.apply_folder(folder, &state, fresh),
+            Event::Folder { folder, messages, gone } => self.apply_folder(folder, &messages, &gone),
             Event::Synced => {
                 self.sync.synced_at = Some(Instant::now());
                 self.sync.trouble = None;
@@ -252,19 +249,18 @@ impl crate::app::App {
         }
     }
 
-    /// Pone una carpeta como está en el servidor: quita los correos que ya no están,
-    /// actualiza las marcas y añade los nuevos. Lo que el usuario cambió y el servidor
+    /// Pone una carpeta como está en el servidor: quita los correos que ya no están
+    /// y actualiza las marcas y la pestaña de los demás. Lo que el usuario cambió y el servidor
     /// aún no confirmó se queda como lo dejó: la foto es de antes de ese cambio.
-    fn apply_folder(&mut self, folder: Folder, state: &FolderState, fresh: Vec<Email>) {
-        let there: HashMap<u32, MessageState> = state.messages.iter().map(|m| (m.uid, *m)).collect();
+    fn apply_folder(&mut self, folder: Folder, messages: &[MessageState], gone: &HashSet<u32>) {
+        let there: HashMap<u32, MessageState> = messages.iter().map(|m| (m.uid, *m)).collect();
         let selected = self.current().map(|e| e.id);
         self.keeping_selection(|app| {
-            // Los que no tienen uid son copias locales, o se están moviendo.
-            app.emails.retain(|e| e.folder != folder || e.uid == 0 || e.uid < state.floor || there.contains_key(&e.uid));
+            app.emails.retain(|e| e.folder != folder || !gone.contains(&e.uid));
             for e in app.emails.iter_mut().filter(|e| e.folder == folder && e.uid != 0) {
-                if let Some(m) = there.get(&e.uid)
-                    && !app.changes.is_marking(e.id)
-                {
+                let Some(m) = there.get(&e.uid) else { continue };
+                e.tab = m.tab;
+                if !app.changes.is_marking(e.id) {
                     e.unread = m.unread;
                     e.starred = m.starred;
                 }
@@ -275,7 +271,6 @@ impl crate::app::App {
             self.focus = Focus::List;
             self.toast("El correo que leías ya no está aquí: cambió fuera de termail", ToastKind::Info);
         }
-        self.merge(fresh);
     }
 
     /// Pide mirar ya qué cambió en el servidor.
@@ -354,7 +349,7 @@ mod tests {
     use crate::app::App;
     use crate::backend::{BackendError, Mailbox, Overview};
     use crate::mock::MockBackend;
-    use crate::model::Block;
+    use crate::model::{Block, Tab};
     use crate::worker::{self, Plan};
 
     fn account() -> Account {
@@ -428,6 +423,7 @@ mod tests {
             unread: false,
             starred: false,
             labels: vec![],
+            tab: Tab::Primary,
             attachments: vec![],
             body: vec![Block::Text("principio".into())],
             partial: None,
@@ -509,7 +505,7 @@ mod tests {
     // ── Cambios hechos fuera de termail ─────────────────────────────────
 
     use crate::app::SidebarItem;
-    use crate::backend::{MailBackend, Mark, Outgoing, Page, Text};
+    use crate::backend::{FolderState, MailBackend, Mark, Outgoing, Text};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc::UnboundedSender;
@@ -558,20 +554,18 @@ mod tests {
         async fn folders(&self) -> backend::Result<Vec<Folder>> {
             Ok(vec![Folder::Inbox, Folder::Sent, Folder::Trash])
         }
-        async fn emails(&self, folder: Folder, skip: u32, take: u32) -> backend::Result<Page> {
-            let all = self.list(folder)?;
-            Ok(Page { total: all.len() as u32, emails: all.into_iter().skip(skip as usize).take(take as usize).collect() })
-        }
         async fn full_text(&self, _: Folder, _: u32) -> backend::Result<Text> {
             Err(BackendError("no".into()))
         }
-        async fn state(&self, folder: Folder, limit: u32, oldest: Option<u32>) -> backend::Result<FolderState> {
+        async fn state(&self, folder: Folder, limit: u32, known: &[u32]) -> backend::Result<FolderState> {
             let all = self.list(folder)?;
-            let total = all.len() as u32;
-            let window = all.iter().take(limit as usize).map(|e| e.uid).min().unwrap_or(u32::MAX);
-            let floor = if total <= limit { 0 } else { window.min(oldest.unwrap_or(u32::MAX)) };
-            let messages = all.iter().filter(|e| e.uid >= floor).map(|e| MessageState { uid: e.uid, unread: e.unread, starred: e.starred }).collect();
-            Ok(FolderState { messages, floor, total })
+            let messages = all
+                .iter()
+                .enumerate()
+                .filter(|(n, e)| *n < limit as usize || known.contains(&e.uid))
+                .map(|(_, e)| MessageState { uid: e.uid, unread: e.unread, starred: e.starred, tab: e.tab })
+                .collect();
+            Ok(FolderState { messages, total: all.len() as u32 })
         }
         async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> backend::Result<Vec<Email>> {
             let found = self.list(folder)?.into_iter().filter(|e| uids.contains(&e.uid)).collect();
@@ -623,6 +617,7 @@ mod tests {
         let s = server.clone();
         let mut app = App::connecting(account(), worker::spawn(plan, || async { Ok(s) }));
         tick_until(&mut app, |a| a.sync.phase == Phase::Done);
+        server.edit(|s| s.downloaded.clear());
         app.splash = None;
         app
     }
@@ -747,8 +742,8 @@ mod tests {
         press(&mut app, KeyCode::Char('s'));
         app.list_idx = 1;
         press(&mut app, KeyCode::Char('e'));
-        let before = [5, 4].map(|uid| MessageState { uid, unread: false, starred: false }).to_vec();
-        app.apply_folder(Folder::Inbox, &FolderState { messages: before, floor: 0, total: 2 }, vec![email(4, Folder::Inbox, 2)]);
+        app.apply_folder(Folder::Inbox, &[5, 4].map(seen), &HashSet::new());
+        app.merge(vec![email(4, Folder::Inbox, 2)]);
         assert_eq!(uids(&app, Folder::Inbox), vec![5]);
         assert!(app.emails.iter().find(|e| e.uid == 5).unwrap().starred);
         assert_eq!(app.emails.len(), 2, "el movido sigue en su carpeta nueva");
@@ -756,10 +751,43 @@ mod tests {
     }
 
     #[test]
-    fn emails_older_than_the_picture_are_left_alone() {
-        let mut app = app_with(vec![email(9, Folder::Inbox, 1), email(5, Folder::Inbox, 2), email(5, Folder::Sent, 3)]);
-        app.apply_folder(Folder::Inbox, &FolderState { messages: vec![], floor: 6, total: 50 }, vec![]);
-        assert_eq!(app.emails.iter().map(|e| (e.folder, e.uid)).collect::<Vec<_>>(), vec![(Folder::Inbox, 5), (Folder::Sent, 5)]);
+    fn only_what_the_server_says_is_gone_disappears() {
+        let mut app = app_with(vec![email(9, Folder::Inbox, 1), email(5, Folder::Inbox, 2), email(9, Folder::Sent, 3)]);
+        app.apply_folder(Folder::Inbox, &[], &HashSet::from([9]));
+        assert_eq!(app.emails.iter().map(|e| (e.folder, e.uid)).collect::<Vec<_>>(), vec![(Folder::Inbox, 5), (Folder::Sent, 9)]);
+    }
+
+    /// Las marcas de un correo leído y sin destacar, en Principal.
+    fn seen(uid: u32) -> MessageState {
+        MessageState { uid, unread: false, starred: false, tab: Tab::Primary }
+    }
+
+    #[test]
+    fn the_inbox_is_split_in_tabs_and_follows_the_server() {
+        let mut promo = email(6, Folder::Inbox, 1);
+        promo.tab = Tab::Promotions;
+        promo.unread = true;
+        let server = FakeServer::with(vec![promo, email(5, Folder::Inbox, 2), email(4, Folder::Inbox, 3)]);
+        let mut app = synced_app(&server, Plan::default());
+        let tab = |app: &App, t| -> Vec<u32> { app.visible_in(SidebarItem::Tab(t)).into_iter().map(|i| app.emails[i].uid).collect() };
+        assert_eq!(app.current_view(), SidebarItem::Tab(Tab::Primary), "se abre en Principal");
+        assert_eq!((tab(&app, Tab::Primary), tab(&app, Tab::Promotions)), (vec![5, 4], vec![6]));
+        assert_eq!(app.total_unread(), 0, "lo de otras pestañas no cuenta como pendiente");
+
+        // Se cambia de pestaña en la web, sin que cambie nada más.
+        server.edit(|s| s.emails[1].tab = Tab::Social);
+        refresh(&mut app);
+        assert_eq!((tab(&app, Tab::Primary), tab(&app, Tab::Social)), (vec![4], vec![5]));
+        server.edit(|s| assert!(s.downloaded.is_empty(), "no hace falta descargarlo otra vez"));
+
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!((app.current_view(), app.current().unwrap().uid), (SidebarItem::Tab(Tab::Promotions), 6));
+        // La búsqueda lleva a la pestaña donde está el correo.
+        press(&mut app, KeyCode::Char('/'));
+        "Asunto 5".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.current_view(), app.current().unwrap().uid), (SidebarItem::Tab(Tab::Social), 5));
+        app.shutdown();
     }
 
     #[test]
@@ -768,12 +796,12 @@ mod tests {
         app.splash = None;
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Down); // el correo 5
-        app.apply_folder(Folder::Inbox, &FolderState { messages: vec![MessageState { uid: 5, unread: false, starred: false }], floor: 0, total: 1 }, vec![]);
+        app.apply_folder(Folder::Inbox, &[seen(5)], &HashSet::from([9]));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.current().unwrap().uid, 5);
         // Y si el elegido ya no está, lo dice.
         press(&mut app, KeyCode::Char('/'));
-        app.apply_folder(Folder::Inbox, &FolderState { messages: vec![], floor: 0, total: 0 }, vec![]);
+        app.apply_folder(Folder::Inbox, &[], &HashSet::from([5]));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.toast.as_ref().unwrap().message, "Ese correo ya no está");
     }

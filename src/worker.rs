@@ -4,8 +4,8 @@
 //! [`Event`]s cuando le toca dibujar. El hilo tiene su propio runtime de tokio y es
 //! dueño de la sesión con el servidor.
 //!
-//! Primero carga lo más reciente de la bandeja, para que la interfaz pueda
-//! mostrarse enseguida; después el resto, poco a poco. Entre un trozo y otro
+//! Primero carga la pestaña principal de la bandeja, para que la interfaz pueda
+//! mostrarse enseguida; después el resto, a trozos. Entre un trozo y otro
 //! atiende las peticiones que hayan llegado (por ejemplo, el texto completo de un
 //! correo que se acaba de abrir, o archivar uno).
 //!
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::backend::{BackendError, FolderState, MailBackend, Mark, Outgoing, Overview, Text};
+use crate::backend::{BackendError, MailBackend, Mark, MessageState, Outgoing, Overview, Text, set_tabs};
 use crate::model::{Account, Email, Folder};
 
 #[derive(Debug)]
@@ -57,12 +57,14 @@ pub enum Event {
     Ready { account: Account },
     /// Cifras de la bandeja y del resumen.
     Overview(Overview),
-    /// Un trozo de una carpeta. `total` son todos los que tiene; `target` cuántos se van a cargar.
-    Emails { folder: Folder, emails: Vec<Email>, total: u32, target: u32 },
+    /// Correos que la interfaz no tenía. `target` son los que se van a mandar de esta
+    /// carpeta entre todos los trozos.
+    Emails { folder: Folder, emails: Vec<Email>, target: u32 },
     /// Terminó la carga inicial.
     Done,
-    /// Cómo está ahora una carpeta en el servidor, con los correos que no se habían mandado.
-    Folder { folder: Folder, state: FolderState, fresh: Vec<Email> },
+    /// Cómo están ahora los correos de una carpeta en el servidor, y cuáles de los que ya
+    /// se mandaron no están. Los que falten llegan después, en [`Event::Emails`].
+    Folder { folder: Folder, messages: Vec<MessageState>, gone: HashSet<u32> },
     /// Se revisaron todas las carpetas.
     Synced,
     /// No se pudo revisar. Se volverá a intentar solo.
@@ -162,8 +164,6 @@ where
 struct Channel {
     events: mpsc::Sender<Event>,
     requests: UnboundedReceiver<Request>,
-    /// Cuántos correos ha sacado el usuario de cada carpeta mientras se cargaba.
-    removed: HashMap<Folder, u32>,
     /// Los uid de cada carpeta que ya tiene la interfaz: no hay que descargarlos otra vez.
     known: HashMap<Folder, HashSet<u32>>,
     /// Cuántos correos tenía la bandeja la última vez que se mandaron las cifras.
@@ -203,27 +203,14 @@ impl Channel {
                         if let Ok(pairs) = &moved
                             && from != to
                         {
-                            *self.removed.entry(from).or_default() += uids.len() as u32;
                             // La interfaz ya tiene el correo: solo cambió de sitio.
                             self.known.entry(to).or_default().extend(pairs.iter().map(|&(_, new)| new));
                         }
                         moved
                     }
-                    Change::Send(message) => {
-                        let sent = backend.send(&message).await;
-                        if sent.is_ok() && message.replaces_draft.is_some() {
-                            *self.removed.entry(Folder::Drafts).or_default() += 1;
-                        }
-                        sent.map(|()| vec![])
-                    }
+                    Change::Send(message) => backend.send(&message).await.map(|()| vec![]),
                     Change::SaveDraft(message) => backend.save_draft(&message).await.map(|uid| vec![(message.replaces_draft.unwrap_or(0), uid)]),
-                    Change::DeleteDraft { uid } => {
-                        let deleted = backend.delete_draft(uid).await;
-                        if deleted.is_ok() {
-                            *self.removed.entry(Folder::Drafts).or_default() += 1;
-                        }
-                        deleted.map(|()| vec![])
-                    }
+                    Change::DeleteDraft { uid } => backend.delete_draft(uid).await.map(|()| vec![]),
                 };
                 self.send(Event::Changed { id, result: result.map_err(|e| e.to_string()) });
             }
@@ -238,7 +225,7 @@ where
     Fut: Future<Output = crate::backend::Result<B>>,
     F: FnOnce() -> Fut,
 {
-    let mut ch = Channel { events, requests, removed: HashMap::new(), known: HashMap::new(), inbox_total: 0, refresh: false };
+    let mut ch = Channel { events, requests, known: HashMap::new(), inbox_total: 0, refresh: false };
     ch.send(Event::Status("Conectando…".into()));
     let backend = match connect().await {
         Ok(b) => b,
@@ -249,7 +236,11 @@ where
         }
     };
 
-    match load(&plan, &backend, &mut ch).await {
+    let loaded = async {
+        ch.send(Event::Ready { account: backend.account().await? });
+        sync(&plan, &backend, &mut ch, true).await
+    };
+    match loaded.await {
         Ok(true) => {
             ch.send(Event::Done);
             keep_in_sync(&plan, &backend, &mut ch).await;
@@ -282,7 +273,7 @@ async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel
         }
         // Los avisos de antes de empezar quedan cubiertos por esta revisión.
         while news.try_recv().is_ok() {}
-        let wait = match sync(plan, backend, ch).await {
+        let wait = match sync(plan, backend, ch, false).await {
             Ok(true) => {
                 failures = 0;
                 ch.send(Event::Synced);
@@ -300,79 +291,62 @@ async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel
     }
 }
 
-/// Mira qué cambió en cada carpeta desde la última vez y descarga solo los correos
-/// que faltan. `Ok(false)` si la interfaz se fue antes de terminar.
-async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel) -> Result<bool, BackendError> {
+/// Mira qué cambió en cada carpeta desde la última vez y descarga, a trozos, solo los
+/// correos que faltan. La primera vez (`first`) faltan todos: es la carga inicial.
+/// `Ok(false)` si la interfaz se fue antes de terminar.
+async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first: bool) -> Result<bool, BackendError> {
     for folder in backend.folders().await? {
-        let (limit, _) = plan.for_folder(folder);
-        let known = ch.known.get(&folder).cloned().unwrap_or_default();
-        let state = backend.state(folder, limit, known.iter().min().copied()).await?;
-        let missing: Vec<u32> = state.messages.iter().map(|m| m.uid).filter(|u| !known.contains(u)).collect();
-        let fresh = if missing.is_empty() { vec![] } else { backend.emails_by_uid(folder, &missing).await? };
-
-        let changed = folder == Folder::Inbox && (!fresh.is_empty() || state.total != ch.inbox_total);
-        let total = state.total;
-        ch.known.insert(folder, state.messages.iter().map(|m| m.uid).collect());
-        ch.send(Event::Folder { folder, state, fresh });
-        if changed {
-            ch.send(Event::Overview(backend.overview().await?));
-            ch.inbox_total = total;
+        if first {
+            ch.send(Event::Status(format!("Descargando {}…", folder.name())));
         }
-        if !ch.serve_pending(backend).await {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// La carga inicial. `Ok(false)` si la interfaz se fue antes de terminar.
-async fn load<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel) -> Result<bool, BackendError> {
-    ch.send(Event::Ready { account: backend.account().await? });
-    let folders = backend.folders().await?;
-
-    let mut sent_overview = false;
-    for folder in folders {
         let (limit, chunk) = plan.for_folder(folder);
-        ch.send(Event::Status(format!("Descargando {}…", folder.name())));
-        ch.removed.clear();
-        let mut skip = 0;
-        while skip < limit {
-            let page = backend.emails(folder, skip, chunk.min(limit - skip)).await?;
-            let got = page.emails.len() as u32;
-            ch.known.entry(folder).or_default().extend(page.emails.iter().map(|e| e.uid).filter(|&u| u != 0));
-            if folder == Folder::Inbox {
-                ch.inbox_total = page.total;
-            }
-            ch.send(Event::Emails { folder, emails: page.emails, total: page.total, target: limit.min(page.total) });
-            skip += got;
+        let known: Vec<u32> = ch.known.get(&folder).into_iter().flatten().copied().collect();
+        let state = backend.state(folder, limit, &known).await?;
+        let there: HashSet<u32> = state.messages.iter().map(|m| m.uid).collect();
+        let gone: HashSet<u32> = known.iter().copied().filter(|u| !there.contains(u)).collect();
 
-            // Con el primer trozo de la bandeja la interfaz ya puede salir; las cifras llegan después.
-            if !sent_overview {
-                sent_overview = true;
+        let ours = ch.known.entry(folder).or_default();
+        ours.retain(|u| there.contains(u));
+        // Primero la pestaña principal; dentro de cada una, lo más reciente.
+        let mut missing: Vec<MessageState> = state.messages.iter().filter(|m| !ours.contains(&m.uid)).copied().collect();
+        missing.sort_by_key(|m| (m.tab, std::cmp::Reverse(m.uid)));
+        let target = missing.len() as u32;
+
+        let mut overview_due = folder == Folder::Inbox && (first || target > 0 || state.total != ch.inbox_total);
+        ch.send(Event::Folder { folder, messages: state.messages, gone });
+        let mut rest = &missing[..];
+        loop {
+            let (now, later) = rest.split_at(rest.len().min(chunk.max(1) as usize));
+            rest = later;
+            let uids: Vec<u32> = now.iter().map(|m| m.uid).collect();
+            let mut emails = if uids.is_empty() { vec![] } else { backend.emails_by_uid(folder, &uids).await? };
+            set_tabs(&mut emails, now);
+            ch.known.entry(folder).or_default().extend(uids);
+            // La primera vez se manda aunque venga vacío: la interfaz espera ese aviso.
+            if first || !now.is_empty() {
+                ch.send(Event::Emails { folder, emails, target });
+            }
+            // Con el primer trozo la interfaz ya puede salir; las cifras llegan después.
+            if std::mem::take(&mut overview_due) {
                 ch.send(Event::Overview(backend.overview().await?));
+                ch.inbox_total = state.total;
             }
             if !ch.serve_pending(backend).await {
                 return Ok(false);
             }
-            // Lo que el usuario sacó de esta carpeta ya no ocupa sitio en ella: sin esto,
-            // el siguiente trozo se saltaría tantos correos como se movieron.
-            let removed = ch.removed.remove(&folder).unwrap_or(0);
-            skip = skip.saturating_sub(removed);
-            if got == 0 || skip >= page.total.saturating_sub(removed) {
+            if rest.is_empty() {
                 break;
             }
         }
     }
-    if !sent_overview {
-        ch.send(Event::Overview(backend.overview().await?));
-    }
-    Ok(ch.serve_pending(backend).await)
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mock::MockBackend;
+    use crate::model::Tab;
 
     /// Espera eventos hasta que `stop` diga basta (o pasen 10 s).
     fn collect(worker: &Worker, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
@@ -410,6 +384,9 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(inbox, vec![4, 4, 3], "los trozos de la bandeja");
+        // Lo primero que llega es la pestaña principal, y nada se repite entre trozos.
+        let mail: Vec<&Email> = events.iter().filter_map(|e| match e { Event::Emails { folder: Folder::Inbox, emails, .. } => Some(emails), _ => None }).flatten().collect();
+        assert!(mail.is_sorted_by_key(|e| e.tab) && mail[0].tab == Tab::Primary && mail[10].tab != Tab::Primary);
 
         // Las cifras llegan justo tras el primer trozo, antes de seguir con la bandeja.
         let first_emails = events.iter().position(|e| matches!(e, Event::Emails { .. })).unwrap();
@@ -430,8 +407,7 @@ mod tests {
         };
         assert_eq!(per_folder(Folder::Inbox), 5);
         assert_eq!(per_folder(Folder::Screener), 1);
-        // `total` sigue diciendo cuántos hay de verdad.
-        assert!(events.iter().any(|e| matches!(e, Event::Emails { folder: Folder::Inbox, total: 11, target: 5, .. })), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::Emails { folder: Folder::Inbox, target: 5, .. })), "{events:?}");
         w.shutdown(Duration::from_secs(2));
     }
 

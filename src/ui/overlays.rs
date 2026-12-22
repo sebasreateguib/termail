@@ -325,6 +325,7 @@ fn help(frame: &mut Frame, area: Rect) {
             ("enter", "abrir"),
             ("esc", "volver"),
             ("g / G", "inicio / final"),
+            ("1 - 4", "pestañas de la bandeja"),
         ],
     );
     l.extend(section(
