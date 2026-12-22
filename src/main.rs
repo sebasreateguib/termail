@@ -1,4 +1,5 @@
 mod app;
+mod attachments;
 mod changes;
 mod compose;
 mod backend;

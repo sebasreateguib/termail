@@ -190,6 +190,15 @@ En Gmail, «Archive» solo muestra lo que archivaste desde termail en esta sesi�
 - **Borradores:** se guardan en la carpeta Borradores de Gmail, así que también los ves en la web y en el móvil. Guardar otra vez un borrador lo sustituye; enviarlo lo quita de Borradores. Si cierras con `ctrl+c` mientras escribes, lo escrito se guarda como borrador, y si sales durante los segundos para deshacer, el correo se envía igual.
 - **Adjuntos:** hasta 25 MB por correo, el límite de Gmail. Los archivos se leen al enviar: si borras uno antes, el envío falla y el borrador vuelve a abrirse.
 
+### Adjuntos recibidos
+
+| Tecla | Qué hace |
+|---|---|
+| `o` | Descargar el adjunto y abrirlo con la app del sistema |
+| `S` | Guardarlo en Descargas (si ya hay uno con ese nombre, le añade un número) |
+
+Si el correo trae varios, se elige cuál. Con `o` solo se abren documentos, imágenes, audio y vídeo; lo demás (programas, comprimidos, páginas web…) solo se puede guardar. Los archivos quedan marcados como descargados, igual que con un navegador, para que macOS los revise antes de abrirlos.
+
 ## Desarrollo
 
 ```sh

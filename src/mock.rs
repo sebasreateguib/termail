@@ -484,6 +484,11 @@ impl MailBackend for MockBackend {
         Err(BackendError("sample data has no full text".into()))
     }
 
+    async fn attachment(&self, _folder: Folder, uid: u32, _part: &[u32]) -> Result<Vec<u8>> {
+        Self::check(&[uid])?;
+        Ok(b"contenido de prueba".to_vec())
+    }
+
     async fn state(&self, folder: Folder, limit: u32, _known: &[u32]) -> Result<FolderState> {
         let mut all: Vec<Email> = numbered().into_iter().filter(|e| e.folder == folder).collect();
         let total = all.len() as u32;

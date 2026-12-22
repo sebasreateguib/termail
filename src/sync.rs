@@ -206,14 +206,19 @@ impl crate::app::App {
                 self.sync.trouble = Some(message);
             }
             Event::FullText { folder, uid, result } => self.apply_full_text(folder, uid, result),
+            Event::Attachment { id, result } => self.apply_attachment(id, result),
             Event::Changed { id, result } => self.apply_changed(id, result),
             Event::Failed(message) => {
                 self.fail_pending(&message);
+                self.fail_downloads();
                 self.toast(format!("Offline: {message}"), ToastKind::Warning);
                 self.sync.phase = Phase::Failed(message);
             }
             // El hilo terminó: lo que quedara pendiente ya no lo va a hacer nadie.
-            Event::Closed => self.fail_pending("the connection to the server was closed"),
+            Event::Closed => {
+                self.fail_downloads();
+                self.fail_pending("the connection to the server was closed");
+            }
         }
     }
 
@@ -555,6 +560,9 @@ mod tests {
             Ok(vec![Folder::Inbox, Folder::Sent, Folder::Trash])
         }
         async fn full_text(&self, _: Folder, _: u32) -> backend::Result<Text> {
+            Err(BackendError("no".into()))
+        }
+        async fn attachment(&self, _: Folder, _: u32, _: &[u32]) -> backend::Result<Vec<u8>> {
             Err(BackendError("no".into()))
         }
         async fn state(&self, folder: Folder, limit: u32, known: &[u32]) -> backend::Result<FolderState> {

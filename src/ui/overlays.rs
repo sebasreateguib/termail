@@ -8,6 +8,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
 use super::text;
+use super::reader::file_icon;
+use crate::attachments::{FileAction, PickerState};
 use crate::app::{App, ComposeField, ComposeState, Overlay, SearchState, ToastKind};
 use crate::dates;
 use crate::theme::*;
@@ -61,6 +63,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         Overlay::None => {}
         Overlay::Search(s) => search(frame, area, app, s),
         Overlay::Compose(s) => compose(frame, area, app, s),
+        Overlay::Files(s) => files(frame, area, app, s),
         Overlay::Help => help(frame, area),
     }
 }
@@ -292,6 +295,41 @@ fn compose(frame: &mut Frame, area: Rect, app: &App, s: &ComposeState) {
     frame.render_widget(send, actions);
 }
 
+// ── Adjuntos ─────────────────────────────────────────────────────────────
+
+fn files(frame: &mut Frame, area: Rect, app: &App, s: &PickerState) {
+    let Some(e) = app.emails.iter().find(|e| e.id == s.email) else { return };
+    let rect = centered(area, 64, e.attachments.len() as u16 + 4);
+    let inner = window(frame, rect, if s.action == FileAction::Open { "Open attachment" } else { "Save attachment" }, ACCENT);
+    let (w, h) = (inner.width as usize, inner.height as usize);
+    // Si no caben todos, la lista se desplaza con la selección.
+    let first = (s.selected + 1).saturating_sub(h.max(1));
+    let lines: Vec<Line> = e
+        .attachments
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(h)
+        .map(|(i, a)| {
+            let on = i == s.selected;
+            let bg = if on { SELECTION } else { BG_RAISED };
+            let (icon, color) = file_icon(&a.name);
+            let name = text::truncate(&a.name, w.saturating_sub(text::width(&a.size) + 7));
+            text::spread(
+                vec![
+                    Span::styled(if on { "▌" } else { " " }, Style::new().fg(ACCENT).bg(bg)),
+                    Span::styled(format!("{icon} "), Style::new().fg(color).bg(bg)),
+                    Span::styled(name, Style::new().fg(TEXT).bg(bg)),
+                ],
+                vec![Span::styled(format!("{} ", a.size), Style::new().fg(MUTED).bg(bg))],
+                w,
+            )
+            .style(Style::new().bg(bg))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 // ── Ayuda ────────────────────────────────────────────────────────────────
 
 fn help(frame: &mut Frame, area: Rect) {
@@ -350,6 +388,7 @@ fn help(frame: &mut Frame, area: Rect) {
             ("d", "move to trash"),
             ("s", "star"),
             ("u", "mark read / unread"),
+            ("o / S", "open / save attachments"),
         ],
     );
     r.extend(section(

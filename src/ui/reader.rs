@@ -3,7 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Margin, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
@@ -307,11 +307,7 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
             w,
         ));
         for a in &e.attachments {
-            let icon = match a.name.rsplit('.').next() {
-                Some("png" | "jpg" | "gif" | "svg") => ("▣", MAUVE),
-                Some("pdf") => ("▤", RED),
-                _ => ("▤", ACCENT),
-            };
+            let icon = file_icon(&a.name);
             out.push(Line::from(vec![
                 Span::styled(format!(" {} ", icon.0), Style::new().fg(icon.1).bg(SELECTION)),
                 Span::styled(format!("{}  ", a.name), Style::new().fg(TEXT).bg(SELECTION)),
@@ -322,6 +318,14 @@ fn build(e: &Email, now: &ZonedDateTime, note: Option<TextNote>, w: usize, frame
     }
 
     out
+}
+
+pub fn file_icon(name: &str) -> (&'static str, Color) {
+    match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "heic" => ("▣", MAUVE),
+        "pdf" => ("▤", RED),
+        _ => ("▤", ACCENT),
+    }
 }
 
 /// Tabla de un correo HTML.

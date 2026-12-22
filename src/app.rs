@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::fuzzy;
 use jiff::ZonedDateTime;
 
+use crate::attachments::{FileAction, Files, PickerState};
 use crate::backend::{Mailbox, Mark};
 use crate::changes::Changes;
 use crate::dates;
@@ -57,6 +58,8 @@ pub enum Overlay {
     None,
     Search(SearchState),
     Compose(ComposeState),
+    /// Elegir uno de los adjuntos del correo.
+    Files(PickerState),
     Help,
 }
 
@@ -93,6 +96,8 @@ pub struct App {
     pub fulltext: FullTexts,
     /// Los cambios del usuario que van camino del servidor.
     pub changes: Changes,
+    /// Los adjuntos que se están descargando.
+    pub files: Files,
     /// El último identificador local que se dio a un correo.
     last_email_id: u64,
     pub sidebar: Vec<SidebarItem>,
@@ -142,6 +147,7 @@ impl App {
             sync: Sync::demo(),
             fulltext: FullTexts::default(),
             changes: Changes::default(),
+            files: Files::default(),
             last_email_id,
             sidebar,
             sidebar_idx: 0,
@@ -291,6 +297,7 @@ impl App {
             Overlay::None => self.on_key_main(key),
             Overlay::Search(state) => self.on_key_search(state, key),
             Overlay::Compose(state) => self.on_key_compose(state, key),
+            Overlay::Files(state) => self.on_key_files(state, key),
             Overlay::Help => {
                 if !matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
                     self.overlay = Overlay::Help;
@@ -311,6 +318,8 @@ impl App {
             KeyCode::Char('f') => self.with_current(|app, i| app.open_forward(i)),
             KeyCode::Char('z') => self.undo_send(),
             KeyCode::Char('R') => self.refresh(),
+            KeyCode::Char('o') => self.attachment_action(FileAction::Open),
+            KeyCode::Char('S') => self.attachment_action(FileAction::Save),
             // Las pestañas son lo primero de la barra lateral.
             KeyCode::Char(c @ '1'..='4') => {
                 self.focus = Focus::List;

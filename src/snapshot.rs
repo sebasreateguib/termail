@@ -16,7 +16,7 @@ use crate::app::{App, Focus};
 use crate::ui;
 
 pub const SCENES: &[&str] = &[
-    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "compose", "attach", "forward", "sending", "help", "medium", "connecting", "syncing", "offline",
+    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "compose", "attach", "forward", "sending", "files", "help", "medium", "connecting", "syncing", "offline",
 ];
 
 fn press(app: &mut App, code: KeyCode) {
@@ -107,6 +107,11 @@ fn setup(scene: &str) -> App {
             if let Some(p) = app.pending.as_mut() {
                 p.started = Instant::now().checked_sub(Duration::from_millis(2200)).unwrap();
             }
+        }
+        "files" => {
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Char('o'));
+            press(&mut app, KeyCode::Char('j'));
         }
         "help" => press(&mut app, KeyCode::Char('?')),
         // Con cuenta real: la pantalla de inicio mientras llegan los primeros correos.

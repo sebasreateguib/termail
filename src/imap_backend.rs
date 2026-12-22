@@ -44,6 +44,8 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// que murió sin avisar (al suspender el equipo) la dejaría colgada.
 const STATE_TIMEOUT: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Un adjunto puede pesar decenas de MB.
+const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Cada cuánto se renueva `IDLE` si Gmail no dice nada. El estándar pide menos de 29
 /// min; con menos se nota antes que la conexión murió.
 const IDLE_RENEW: Duration = Duration::from_secs(5 * 60);
@@ -779,6 +781,11 @@ impl MailBackend for ImapBackend {
         Ok(Text { body, preview })
     }
 
+    async fn attachment(&self, folder: Folder, uid: u32, part: &[u32]) -> Result<Vec<u8>> {
+        let remote = self.location_of(folder)?;
+        self.query(ATTACHMENT_TIMEOUT, async |session| Ok(fetch_part(session, remote, uid, part).await?.1)).await
+    }
+
     async fn state(&self, folder: Folder, limit: u32, known: &[u32]) -> Result<FolderState> {
         let remote = self.location_of(folder)?;
         self.query(STATE_TIMEOUT, async |session| fetch_state(session, remote, folder, limit, known).await).await
@@ -1213,6 +1220,36 @@ mod tests {
     /// Crea un correo en la bandeja desde OTRA sesión (como si fuera la web), lo marca y
     /// lo borra, y comprueba que la primera se entera de cada cosa, aviso incluido.
     /// `cargo test real_account_sees -- --ignored --nocapture`
+    #[test]
+    #[ignore = "usa la cuenta real y la red (solo lectura)"]
+    fn real_account_downloads_an_attachment() {
+        let creds = crate::credentials::load_real_default().unwrap().expect("inicia sesión con `termail login` antes");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let b = ImapBackend::connect(&creds).await.unwrap();
+            let state = b.state(Folder::Inbox, 200, &[]).await.unwrap();
+            let uids: Vec<u32> = state.messages.iter().map(|m| m.uid).collect();
+            let emails = b.emails_by_uid(Folder::Inbox, &uids).await.unwrap();
+            // Uno pequeño de cada clase de archivo. No se imprimen los nombres.
+            let mut tried = HashSet::new();
+            for (e, a) in emails.iter().flat_map(|e| e.attachments.iter().map(move |a| (e, a))) {
+                let ext = a.name.rsplit('.').next().unwrap_or("").to_lowercase();
+                if a.size.ends_with("MB") || tried.len() >= 4 || !tried.insert(ext.clone()) {
+                    continue;
+                }
+                let data = b.attachment(Folder::Inbox, e.uid, &a.part).await.unwrap();
+                println!("adjunto .{ext}: decía {}, llegaron {}; empieza por {:?}", a.size, mime::human_size(data.len()), String::from_utf8_lossy(&data[..data.len().min(4)]));
+                assert!(!data.is_empty());
+                assert!(ext != "pdf" || data.starts_with(b"%PDF"), "un PDF empieza por %PDF");
+            }
+            println!("{} correos, {} clases de adjunto probadas", emails.len(), tried.len());
+            // Un mensaje que no existe da un error, no se queda colgado, y la sesión sigue valiendo.
+            assert!(b.attachment(Folder::Inbox, u32::MAX - 1, &[1]).await.is_err());
+            assert!(b.state(Folder::Inbox, 1, &[]).await.is_ok());
+            b.close().await;
+        });
+    }
+
     #[test]
     #[ignore = "usa la cuenta real: crea y borra un correo de prueba"]
     fn real_account_sees_outside_changes() {

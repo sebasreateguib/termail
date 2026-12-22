@@ -90,6 +90,8 @@ pub trait MailBackend {
     async fn folders(&self) -> Result<Vec<Folder>>;
     /// El texto entero de un mensaje (`emails_by_uid` puede traer solo el principio).
     async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text>;
+    /// Los bytes de un adjunto, ya decodificados. `part` es [`crate::model::Attachment::part`].
+    async fn attachment(&self, folder: Folder, uid: u32, part: &[u32]) -> Result<Vec<u8>>;
     /// Qué mensajes conviene tener de una carpeta (unos `limit`, los más recientes; en la
     /// bandeja se reparten entre las pestañas) y, además, cuáles de `known` siguen en
     /// ella. Con sus marcas, pero sin descargarlos.

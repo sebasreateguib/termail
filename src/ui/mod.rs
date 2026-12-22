@@ -167,6 +167,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
             Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
             Span::styled("saving to the server… ", Style::new().fg(SUBTEXT)),
         ]),
+        Phase::Done if app.files.in_flight() > 0 => right.extend([
+            Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
+            Span::styled("downloading the attachment… ", Style::new().fg(SUBTEXT)),
+        ]),
         Phase::Done if app.sync.refreshing => right.extend([
             Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
             Span::styled("refreshing… ", Style::new().fg(SUBTEXT)),
@@ -208,6 +212,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             }
             k
         }
+        Overlay::Files(_) => vec![("j/k", "move"), ("o", "open"), ("S", "save"), ("esc", "cancel")],
         Overlay::Help => vec![("esc", "close")],
         Overlay::None => match app.focus {
             Focus::Sidebar => vec![
@@ -230,6 +235,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             }
             Focus::Reader => {
                 let mut k = vec![("j/k", "scroll")];
+                if app.current().is_some_and(|e| !e.attachments.is_empty()) {
+                    k.extend([("o", "open file"), ("S", "save file")]);
+                }
                 if in_screener {
                     k.extend([("a", "accept"), ("b", "block")]);
                 } else {

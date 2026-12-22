@@ -32,6 +32,8 @@ use crate::model::{Account, Email, Folder};
 pub enum Request {
     /// El texto completo de un correo.
     FullText { folder: Folder, uid: u32 },
+    /// Los bytes de un adjunto. La respuesta llega como [`Event::Attachment`] con el mismo `id`.
+    Attachment { id: u64, folder: Folder, uid: u32, part: Vec<u32> },
     /// Un cambio que pidió el usuario. La respuesta llega como [`Event::Changed`] con el mismo `id`.
     Change { id: u64, change: Change },
     /// Mirar ya qué cambió en el servidor. Responde con [`Event::Synced`] o [`Event::SyncFailed`].
@@ -70,6 +72,7 @@ pub enum Event {
     /// No se pudo revisar. Se volverá a intentar solo.
     SyncFailed(String),
     FullText { folder: Folder, uid: u32, result: Result<Text, String> },
+    Attachment { id: u64, result: Result<Vec<u8>, String> },
     /// Cómo salió un [`Request::Change`]. Si fue un movimiento, trae los pares
     /// (uid viejo, uid nuevo) que haya dicho el servidor; si no, va vacío.
     Changed { id: u64, result: Result<Vec<(u32, u32)>, String> },
@@ -194,6 +197,10 @@ impl Channel {
             Request::FullText { folder, uid } => {
                 let result = backend.full_text(folder, uid).await.map_err(|e| e.to_string());
                 self.send(Event::FullText { folder, uid, result });
+            }
+            Request::Attachment { id, folder, uid, part } => {
+                let result = backend.attachment(folder, uid, &part).await.map_err(|e| e.to_string());
+                self.send(Event::Attachment { id, result });
             }
             Request::Change { id, change } => {
                 let result = match change {
