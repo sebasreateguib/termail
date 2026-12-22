@@ -162,7 +162,6 @@ pub struct Email {
     pub starred: bool,
     pub labels: Vec<Label>,
     pub attachments: Vec<Attachment>,
-    pub newsletter: bool,
     pub body: Vec<Block>,
     /// Si `body` es solo el principio del texto: cuánto pesa el texto entero.
     pub partial: Option<u32>,
@@ -171,22 +170,6 @@ pub struct Email {
     /// La cabecera `In-Reply-To` (sin `<>`): al seguir un borrador de respuesta, la
     /// respuesta sigue en su hilo.
     pub in_reply_to: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SubStatus {
-    Subscribed,
-    Unsubscribed,
-}
-
-#[derive(Clone, Debug)]
-pub struct Newsletter {
-    pub name: String,
-    pub addr: String,
-    pub count: u32,
-    pub frequency: String,
-    pub status: SubStatus,
-    pub marked: bool,
 }
 
 /// La cuenta con la que se inició sesión.

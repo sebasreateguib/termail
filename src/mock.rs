@@ -56,7 +56,6 @@ fn mail(
         starred: false,
         labels: vec![],
         attachments: vec![],
-        newsletter: false,
         body,
         partial: None,
         message_id: None,
@@ -119,7 +118,7 @@ pub fn emails() -> Vec<Email> {
     e.attachments = vec![att("atardecer.gif", "3.1 MB")];
     v.push(e);
 
-    let mut e = mail(
+    let e = mail(
         Inbox,
         "Oxidado Weekly".into(),
         "hola@oxidado.dev".into(),
@@ -151,7 +150,6 @@ pub fn emails() -> Vec<Email> {
             ]),
         ],
     );
-    e.newsletter = true;
     v.push(e);
 
     let mut e = mail(
@@ -217,7 +215,7 @@ pub fn emails() -> Vec<Email> {
     e.labels = vec![Label::Work];
     v.push(e);
 
-    let mut e = mail(
+    let e = mail(
         Inbox,
         "Viajes Cóndor".into(),
         "ofertas@viajescondor.pe".into(),
@@ -241,7 +239,6 @@ pub fn emails() -> Vec<Email> {
             Links(vec!["https://viajescondor.pe/diciembre".into()]),
         ],
     );
-    e.newsletter = true;
     v.push(e);
 
     let mut e = mail(
@@ -293,7 +290,7 @@ pub fn emails() -> Vec<Email> {
     e.starred = true;
     v.push(e);
 
-    let mut e = mail(
+    let e = mail(
         Inbox,
         "Café Dev Semanal".into(),
         "boletin@cafedev.io".into(),
@@ -313,7 +310,6 @@ pub fn emails() -> Vec<Email> {
             Links(vec!["https://cafedev.io/cli-7-reglas".into()]),
         ],
     );
-    e.newsletter = true;
     v.push(e);
 
     let mut e = mail(
@@ -415,26 +411,6 @@ pub fn emails() -> Vec<Email> {
     v
 }
 
-pub fn newsletters() -> Vec<Newsletter> {
-    let n = |name: &str, addr: &str, count, frequency: &str| Newsletter {
-        name: name.to_string(),
-        addr: addr.to_string(),
-        count,
-        frequency: frequency.to_string(),
-        status: SubStatus::Subscribed,
-        marked: false,
-    };
-    vec![
-        n("Tienda Nimbus", "promos@nimbus.pe", 412, "diaria"),
-        n("Viajes Cóndor", "ofertas@viajescondor.pe", 318, "diaria"),
-        n("Red Laboral", "alertas@redlaboral.com", 241, "varias al día"),
-        n("Oxidado Weekly", "hola@oxidado.dev", 52, "semanal"),
-        n("Café Dev Semanal", "boletin@cafedev.io", 49, "semanal"),
-        n("Cine Lumière", "cartelera@lumiere.pe", 37, "semanal"),
-    ]
-}
-
-
 /// Datos de prueba servidos como si fueran un backend real.
 ///
 /// Los cambios (marcas, mover, enviar) no se guardan en ningún sitio, pero contestan
@@ -480,8 +456,8 @@ impl MailBackend for MockBackend {
     }
 
     async fn overview(&self) -> Result<Overview> {
-        // En los datos de prueba las cifras y los totales de newsletters están inventados.
-        Ok(Overview { now: now(), activity: ACTIVITY, total_mails: 2341, newsletters: Some(newsletters()) })
+        // En los datos de prueba las cifras están inventadas.
+        Ok(Overview { now: now(), activity: ACTIVITY, total_mails: 2341 })
     }
 
     async fn folders(&self) -> Result<Vec<Folder>> {

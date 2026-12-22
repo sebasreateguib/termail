@@ -11,7 +11,7 @@ use crate::backend::{Mailbox, Mark};
 use crate::changes::Changes;
 use crate::dates;
 pub use crate::compose::{ComposeField, ComposeState};
-use crate::model::{Account, Block, Email, Folder, Label, Newsletter, SubStatus};
+use crate::model::{Account, Block, Email, Folder, Label};
 use crate::sync::{FullTexts, Sync};
 use crate::worker::Worker;
 
@@ -51,14 +51,9 @@ pub struct SearchState {
     pub results: Vec<SearchHit>,
 }
 
-pub struct NewslettersState {
-    pub selected: usize,
-}
-
 pub enum Overlay {
     None,
     Search(SearchState),
-    Newsletters(NewslettersState),
     Compose(ComposeState),
     Help,
 }
@@ -90,9 +85,6 @@ pub struct App {
     /// Cuántos correos hay en la bandeja de entrada, para la pantalla de inicio.
     pub total_mails: u32,
     pub emails: Vec<Email>,
-    pub newsletters: Vec<Newsletter>,
-    /// Las newsletters ya vienen dadas (datos de prueba); si no, se calculan de los correos.
-    pub newsletters_fixed: bool,
     /// El hilo que habla con el servidor, si hay una cuenta real.
     pub worker: Option<Worker>,
     pub sync: Sync,
@@ -142,8 +134,6 @@ impl App {
             activity: mailbox.overview.activity,
             total_mails: mailbox.overview.total_mails,
             emails,
-            newsletters: mailbox.newsletters,
-            newsletters_fixed: true,
             worker: None,
             sync: Sync::demo(),
             fulltext: FullTexts::default(),
@@ -288,7 +278,6 @@ impl App {
         match std::mem::replace(&mut self.overlay, Overlay::None) {
             Overlay::None => self.on_key_main(key),
             Overlay::Search(state) => self.on_key_search(state, key),
-            Overlay::Newsletters(state) => self.on_key_newsletters(state, key),
             Overlay::Compose(state) => self.on_key_compose(state, key),
             Overlay::Help => {
                 if !matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
@@ -308,9 +297,6 @@ impl App {
             KeyCode::Char('c') => self.open_compose(),
             KeyCode::Char('r') => self.with_current(|app, i| app.open_reply(i)),
             KeyCode::Char('f') => self.with_current(|app, i| app.open_forward(i)),
-            KeyCode::Char('U') => {
-                self.overlay = Overlay::Newsletters(NewslettersState { selected: 0 })
-            }
             KeyCode::Char('z') => self.undo_send(),
             KeyCode::Char('R') => self.refresh(),
 
@@ -564,60 +550,6 @@ impl App {
         self.open_reader();
     }
 
-    // ── Newsletters ─────────────────────────────────────────────────────
-
-    fn on_key_newsletters(&mut self, mut state: NewslettersState, key: KeyEvent) {
-        let len = self.newsletters.len();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('U') => return,
-            // Sin newsletters no hay nada que señalar.
-            _ if len == 0 => {}
-            KeyCode::Char('j') | KeyCode::Down => state.selected = (state.selected + 1).min(len - 1),
-            KeyCode::Char('k') | KeyCode::Up => state.selected = state.selected.saturating_sub(1),
-            KeyCode::Char(' ') => {
-                let n = &mut self.newsletters[state.selected];
-                if n.status == SubStatus::Subscribed {
-                    n.marked = !n.marked;
-                }
-                state.selected = (state.selected + 1).min(len - 1);
-            }
-            KeyCode::Enter => {
-                let mut targets: Vec<usize> =
-                    (0..len).filter(|&i| self.newsletters[i].marked).collect();
-                if targets.is_empty() && self.newsletters[state.selected].status == SubStatus::Subscribed {
-                    targets.push(state.selected);
-                }
-                for &i in &targets {
-                    let n = &mut self.newsletters[i];
-                    n.status = SubStatus::Unsubscribed;
-                    n.marked = false;
-                }
-                match targets.len() {
-                    0 => {}
-                    1 => {
-                        let name = self.newsletters[targets[0]].name.clone();
-                        self.toast(format!("Te diste de baja de {name}"), ToastKind::Success);
-                    }
-                    n => self.toast(format!("Te diste de baja de {n} newsletters"), ToastKind::Success),
-                }
-            }
-            KeyCode::Char('A') => {
-                let n = &self.newsletters[state.selected];
-                let (name, addr) = (n.name.clone(), n.addr.clone());
-                let from_sender: Vec<usize> =
-                    (0..self.emails.len()).filter(|&i| self.emails[i].folder == Folder::Inbox && (self.emails[i].from == name || self.emails[i].addr == addr)).collect();
-                match self.move_emails(&from_sender, Folder::Archive) {
-                    0 if from_sender.is_empty() => self.toast(format!("No hay correos de {name} en la bandeja"), ToastKind::Info),
-                    0 => {}
-                    1 => self.toast(format!("Se archivó 1 correo de {name}"), ToastKind::Info),
-                    count => self.toast(format!("Se archivaron {count} correos de {name}"), ToastKind::Info),
-                }
-            }
-            _ => {}
-        }
-        self.overlay = Overlay::Newsletters(state);
-    }
-
     // ── Enviar ──────────────────────────────────────────────────────────
 
     fn undo_send(&mut self) {
@@ -652,7 +584,6 @@ impl App {
                 starred: false,
                 labels: vec![],
                 attachments: draft.local_attachments(),
-                newsletter: false,
                 body: vec![Block::Text(body)],
                 partial: None,
                 message_id: None,

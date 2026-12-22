@@ -33,7 +33,7 @@ use crate::smtp::{self, Payload};
 /// De la parte de texto de cada mensaje se descargan como mucho estos bytes.
 /// Los adjuntos no dependen de esto: se leen de BODYSTRUCTURE.
 const TEXT_CAP: u32 = 64 * 1024;
-/// Tope del texto cuando se pide entero, para no bajar decenas de MB por un newsletter enorme.
+/// Tope del texto cuando se pide entero, para no bajar decenas de MB por un correo enorme.
 const FULL_TEXT_CAP: u32 = 4 * 1024 * 1024;
 /// Si la sesión lleva este tiempo sin usarse, se comprueba (con `NOOP`) antes de
 /// usarla: pudo cortarse la red, o cerrarla Gmail.
@@ -671,7 +671,6 @@ async fn with_texts(session: &mut ImapSession, fetched: &[Fetch], folder: Folder
                 starred: item.starred,
                 labels: vec![],
                 attachments: item.attachments,
-                newsletter: h.newsletter,
                 body,
                 partial: truncated.get(&item.uid).copied(),
                 message_id: h.message_id,
@@ -713,7 +712,7 @@ impl MailBackend for ImapBackend {
         self.query(FETCH_TIMEOUT, async |session| {
             let total = session.examine("INBOX").await.map_err(be)?.exists;
             let activity = inbox_activity(session, &now).await?;
-            Ok(Overview { now, activity, total_mails: total, newsletters: None })
+            Ok(Overview { now, activity, total_mails: total })
         })
         .await
     }
@@ -1112,7 +1111,7 @@ mod tests {
             }
             let count = |f: &dyn Fn(&Email) -> bool| e.iter().filter(|x| f(x)).count();
             let dup = e.len() - e.iter().map(|x| (x.folder, x.uid)).collect::<std::collections::HashSet<_>>().len();
-            println!("sin leer: {}   con adjuntos: {}   newsletters: {}   cortados: {}   duplicados: {dup}", count(&|x| x.unread), count(&|x| !x.attachments.is_empty()), count(&|x| x.newsletter), count(&|x| x.partial.is_some()));
+            println!("sin leer: {}   con adjuntos: {}   cortados: {}   duplicados: {dup}", count(&|x| x.unread), count(&|x| !x.attachments.is_empty()), count(&|x| x.partial.is_some()));
             println!("remitente vacío: {}   sin asunto: {}   ilegibles: {}   sin texto: {}", count(&|x| x.from.is_empty()), count(&|x| x.subject == "(sin asunto)"), count(&|x| x.subject == "(mensaje ilegible)"), count(&|x| matches!(x.body.as_slice(), [Block::Text(t)] if t == "(sin texto)")));
             println!("actividad 14 días: {:?} (suma {})   total en bandeja: {}", o.activity, o.activity.iter().sum::<u32>(), o.total_mails);
             assert!(!e.is_empty());

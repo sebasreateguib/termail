@@ -1,7 +1,7 @@
 //! De los bytes de un mensaje (RFC 822/MIME) a lo que muestra la interfaz.
 
 use mail_parser::decoders::html::html_to_text;
-use mail_parser::{HeaderName, Message, MessageParser};
+use mail_parser::{Message, MessageParser};
 
 use crate::model::Block;
 
@@ -15,8 +15,6 @@ pub struct Headers {
     /// Todas las direcciones de `To`, separadas por comas.
     pub to_all: String,
     pub subject: String,
-    /// Trae la cabecera `List-Unsubscribe` o `List-Id`: es de una lista de correo.
-    pub newsletter: bool,
     /// Fecha de la cabecera `Date` (segundos desde 1970), por si el servidor no da la suya.
     pub sent_at: Option<i64>,
     /// La cabecera `Message-ID`, sin `<>`.
@@ -34,7 +32,6 @@ impl Headers {
             to_addr: String::new(),
             to_all: String::new(),
             subject: "(mensaje ilegible)".into(),
-            newsletter: false,
             sent_at: None,
             message_id: None,
             in_reply_to: None,
@@ -58,7 +55,6 @@ impl Headers {
             to_addr,
             to_all,
             subject: msg.subject().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("(sin asunto)").to_string(),
-            newsletter: msg.header_raw(HeaderName::ListUnsubscribe).is_some() || msg.header_raw(HeaderName::ListId).is_some(),
             sent_at: msg.date().map(|d| d.to_timestamp()),
             message_id: msg.message_id().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string),
             in_reply_to: msg.in_reply_to().as_text().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string),
@@ -212,7 +208,6 @@ mod tests {
         assert_eq!(p.head.from_addr, "lucia@estudionorte.pe");
         assert_eq!(p.head.to_addr, "yo@gmail.com");
         assert_eq!(p.head.subject, "Revisión del diseño");
-        assert!(!p.head.newsletter);
         assert_eq!(p.body.len(), 3);
         assert_eq!(text_of(&p.body[0]), "¡Hola!");
         assert!(matches!(&p.body[2], Block::Quote(q) if q == "Sobre la landing\n¿lo vemos el jueves?"));
@@ -238,10 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn newsletter_headers_and_html_only_body() {
-        let raw = "From: Oxidado Weekly <hola@oxidado.dev>\r\nSubject: #212\r\nList-Unsubscribe: <https://oxidado.dev/baja>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Ratatui 0.30</h1><p>La nueva versión llegó.</p></body></html>\r\n";
+    fn an_html_only_body_becomes_text() {
+        let raw = "From: Oxidado Weekly <hola@oxidado.dev>\r\nSubject: #212\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Ratatui 0.30</h1><p>La nueva versión llegó.</p></body></html>\r\n";
         let p = parse(raw.as_bytes());
-        assert!(p.head.newsletter);
         let all: String = p.body.iter().map(text_of).collect::<Vec<_>>().join(" ");
         assert!(all.contains("Ratatui 0.30") && all.contains("La nueva versión llegó"), "{all}");
         assert!(!all.contains('<'), "quedaron etiquetas HTML: {all}");

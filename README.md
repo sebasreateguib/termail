@@ -79,7 +79,6 @@ Se añadirán cuando se implemente cada funcionalidad:
 
 ### 🧹 2. Herramientas para ordenar la bandeja
 
-- **Darse de baja de newsletters en bloque:** una vista que agrupa los boletines por remitente ("Amazon: 342 correos, LinkedIn: 128…") y te da de baja con una tecla, usando la cabecera estándar `List-Unsubscribe`.
 - **Filtro de remitentes nuevos:** los correos de gente que nunca te ha escrito van a una bandeja aparte, y tú decides si los aceptas o los bloqueas.
 - **Deshacer envío:** unos segundos de espera antes de enviar de verdad, con una tecla para cancelar.
 - **Posponer correos:** *más adelante*.
@@ -133,7 +132,7 @@ enum Auth {
 - [x] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos, y borradores guardados en el servidor.
 - [x] **Actualización automática:** los correos nuevos y lo que haces en la web o el móvil aparecen solos.
 - [ ] **Fase 2, búsqueda:** caché en SQLite y búsqueda instantánea.
-- [ ] **Fase 3, ordenar la bandeja:** baja de newsletters en bloque, filtro de remitentes nuevos, deshacer envío.
+- [ ] **Fase 3, ordenar la bandeja:** filtro de remitentes nuevos, deshacer envío.
 - [ ] **Fase 4, visor:** imágenes, GIFs animados y visor de HTML.
 - [ ] **Fase 5:** posponer correos.
 - [ ] **Fase 6:** IA opcional.
@@ -151,7 +150,7 @@ cargo run -- folders              # las carpetas del servidor y cuál es cuál e
 
 `login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
 
-Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «guardando en el servidor…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría. Darse de baja de newsletters sigue siendo solo local.
+Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «guardando en el servidor…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría.
 
 ### Actualización automática
 

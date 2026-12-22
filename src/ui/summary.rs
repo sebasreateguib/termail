@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
 use super::text;
 use crate::app::{App, SidebarItem};
 use crate::dates;
-use crate::model::{Folder, SubStatus};
+use crate::model::Folder;
 use crate::theme::*;
 
 const BARS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
@@ -80,33 +80,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         bottom.push(Span::styled(format!("  {total} correos · 14 días"), Style::new().fg(MUTED)));
     }
 
-    // ── Newsletters ─────────────────────────────────────────────────────
-    let pending: u32 = app
-        .newsletters
-        .iter()
-        .filter(|n| n.status == SubStatus::Subscribed)
-        .map(|n| n.count)
-        .sum();
-    // Con una cuenta real solo se cuentan los correos cargados, no los de todo el año.
-    let label = match (app.newsletters_fixed, w >= 52) {
-        (true, true) => " correos de newsletters este año   ",
-        (true, false) => " de newsletters este año  ",
-        (false, true) => " newsletters entre los cargados   ",
-        (false, false) => " newsletters cargadas  ",
-    };
-    let newsletters = vec![
-        Span::styled(text::thousands(pending), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
-        Span::styled(label, Style::new().fg(MUTED)),
-        Span::styled(" U ", Style::new().fg(ACCENT).bg(SELECTION).add_modifier(Modifier::BOLD)),
-        Span::styled(" limpiar", Style::new().fg(MUTED)),
-    ];
-
     let lines = vec![
         Line::from(text::truncate_spans(stats, w)),
         Line::raw(""),
         Line::from(text::truncate_spans(top, w)),
         Line::from(text::truncate_spans(bottom, w)),
-        Line::from(text::truncate_spans(newsletters, w)),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }

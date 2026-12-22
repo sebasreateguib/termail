@@ -208,13 +208,6 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             }
             k
         }
-        Overlay::Newsletters(_) => vec![
-            ("j/k", "mover"),
-            ("espacio", "marcar"),
-            ("enter", "darse de baja"),
-            ("A", "archivar todos"),
-            ("esc", "cerrar"),
-        ],
         Overlay::Help => vec![("esc", "cerrar")],
         Overlay::None => match app.focus {
             Focus::Sidebar => vec![
@@ -222,7 +215,6 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ("enter", "abrir carpeta"),
                 ("/", "buscar"),
                 ("c", "redactar"),
-                ("U", "newsletters"),
             ],
             Focus::List => {
                 let in_drafts = app.current().is_some_and(|e| e.folder == Folder::Drafts);
@@ -232,7 +224,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 } else {
                     k.extend([("e", "archivar"), ("s", "destacar")]);
                 }
-                k.extend([("/", "buscar"), ("c", "redactar"), ("U", "newsletters")]);
+                k.extend([("/", "buscar"), ("c", "redactar")]);
                 k
             }
             Focus::Reader => {

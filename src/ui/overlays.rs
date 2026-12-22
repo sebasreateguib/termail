@@ -1,4 +1,4 @@
-//! Ventanas flotantes: búsqueda, newsletters, redactar, ayuda y avisos.
+//! Ventanas flotantes: búsqueda, redactar, ayuda y avisos.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -8,9 +8,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
 use super::text;
-use crate::app::{App, ComposeField, ComposeState, NewslettersState, Overlay, SearchState, ToastKind};
+use crate::app::{App, ComposeField, ComposeState, Overlay, SearchState, ToastKind};
 use crate::dates;
-use crate::model::SubStatus;
 use crate::theme::*;
 
 /// Oscurece lo que hay detrás de una ventana flotante.
@@ -61,7 +60,6 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     match &app.overlay {
         Overlay::None => {}
         Overlay::Search(s) => search(frame, area, app, s),
-        Overlay::Newsletters(s) => newsletters(frame, area, app, s),
         Overlay::Compose(s) => compose(frame, area, app, s),
         Overlay::Help => help(frame, area),
     }
@@ -164,121 +162,6 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
         w,
     );
     frame.render_widget(hint, footer);
-}
-
-// ── Newsletters ──────────────────────────────────────────────────────────
-
-fn newsletters(frame: &mut Frame, area: Rect, app: &App, s: &NewslettersState) {
-    let rows = app.newsletters.len() as u16;
-    let rect = centered(area, 106, rows * 2 + 9);
-    let inner = window(frame, rect, "Newsletters", PEACH);
-    let w = inner.width as usize;
-    let buf = frame.buffer_mut();
-
-    let total: u32 = app.newsletters.iter().map(|n| n.count).sum();
-    let done = app.newsletters.iter().filter(|n| n.status == SubStatus::Unsubscribed).count();
-    let max = app.newsletters.iter().map(|n| n.count).max().unwrap_or(1);
-
-    let mut right = vec![];
-    if done > 0 {
-        right.push(Span::styled(format!("✓ {done} dados de baja"), Style::new().fg(GREEN)));
-    }
-    let summary = text::spread(
-        vec![
-            Span::styled(format!("{} remitentes", app.newsletters.len()), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
-            Span::styled(" te enviaron ", Style::new().fg(SUBTEXT)),
-            Span::styled(format!("{} correos", text::thousands(total)), Style::new().fg(PEACH).add_modifier(Modifier::BOLD)),
-            Span::styled(if app.newsletters_fixed { " este año" } else { ", contando los cargados" }, Style::new().fg(SUBTEXT)),
-        ],
-        right,
-        w,
-    );
-    buf.set_line(inner.x, inner.y, &summary, inner.width);
-
-    // Columnas: marca(4) nombre(20) barra(flex) cantidad(7) frecuencia(15) estado(16).
-    let name_w = 20;
-    let fixed = 4 + name_w + 7 + 18 + 16;
-    let bar_w = w.saturating_sub(fixed + 2).max(6);
-
-    let head = Style::new().fg(MUTED).add_modifier(Modifier::BOLD);
-    let header = Line::from(vec![
-        Span::styled(format!("    {:<name_w$}", "REMITENTE"), head),
-        Span::styled(format!("{:<bar_w$}  ", "VOLUMEN"), head),
-        Span::styled(format!("{:>7}", "CORREOS"), head),
-        Span::styled(format!("   {:<15}", "FRECUENCIA"), head),
-        Span::styled(format!("{:>16}", "ESTADO"), head),
-    ]);
-    if inner.height > 2 {
-        buf.set_line(inner.x, inner.y + 2, &header, inner.width);
-    }
-
-    for (i, n) in app.newsletters.iter().enumerate() {
-        let y = inner.y + 4 + i as u16 * 2;
-        if y >= inner.bottom() {
-            break;
-        }
-        let selected = i == s.selected;
-        let off = n.status == SubStatus::Unsubscribed;
-
-        if selected {
-            let r = Rect::new(inner.x - 1, y, inner.width + 2, 1);
-            buf.set_style(r, Style::new().bg(SELECTION));
-            buf.set_string(r.x, y, "▌", Style::new().fg(PEACH));
-        }
-
-        let mark = if off {
-            Span::styled(" ✓  ", Style::new().fg(GREEN))
-        } else if n.marked {
-            Span::styled(" ◉  ", Style::new().fg(PEACH).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled(" ○  ", Style::new().fg(MUTED))
-        };
-        let name_style = if off {
-            Style::new().fg(MUTED).add_modifier(Modifier::CROSSED_OUT)
-        } else {
-            Style::new().fg(TEXT).add_modifier(Modifier::BOLD)
-        };
-
-        // Barra proporcional con bloques parciales para que sea suave.
-        let ratio = n.count as f32 / max as f32;
-        let cells = ratio * bar_w as f32;
-        let full = cells.floor() as usize;
-        let partial = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][((cells.fract()) * 8.0) as usize];
-        let bar = format!("{}{}", "█".repeat(full), partial);
-        let bar_color = if off { BORDER } else { blend(TEAL, PEACH, ratio) };
-        let bar_pad = bar_w.saturating_sub(text::width(&bar));
-
-        let status = if off {
-            Span::styled(format!("{:>16}", "dado de baja"), Style::new().fg(GREEN))
-        } else if n.marked {
-            Span::styled(format!("{:>16}", "se dará de baja"), Style::new().fg(PEACH))
-        } else {
-            Span::styled(format!("{:>16}", "suscrito"), Style::new().fg(SUBTEXT))
-        };
-
-        let line = Line::from(vec![
-            mark,
-            Span::styled(format!("{:<name_w$}", text::truncate(&n.name, name_w - 1)), name_style),
-            Span::styled(bar, Style::new().fg(bar_color)),
-            Span::raw(" ".repeat(bar_pad + 2)),
-            Span::styled(format!("{:>7}", n.count), Style::new().fg(if off { MUTED } else { TEXT })),
-            Span::styled(format!("   {:<15}", n.frequency), Style::new().fg(MUTED)),
-            status,
-        ]);
-        buf.set_line(inner.x, y, &line, inner.width);
-    }
-
-    let note_y = inner.y + 4 + rows * 2;
-    if note_y < inner.bottom() {
-        let note = Line::from(vec![
-            Span::styled("↳ ", Style::new().fg(ACCENT)),
-            Span::styled(
-                "La baja usa la cabecera List-Unsubscribe del correo: sin abrir el navegador.",
-                Style::new().fg(MUTED).add_modifier(Modifier::ITALIC),
-            ),
-        ]);
-        buf.set_line(inner.x, note_y, &note, inner.width);
-    }
 }
 
 // ── Redactar ─────────────────────────────────────────────────────────────
@@ -472,7 +355,6 @@ fn help(frame: &mut Frame, area: Rect) {
         "HERRAMIENTAS",
         &[
             ("/", "buscar"),
-            ("U", "newsletters"),
             ("a / b", "aceptar / bloquear remitente"),
             ("z", "deshacer envío"),
             ("R", "actualizar ahora"),

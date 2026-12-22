@@ -475,7 +475,6 @@ pub fn draft_email(id: u64, state: &ComposeState, app: &App) -> Email {
         starred: false,
         labels: vec![],
         attachments: state.local_attachments(),
-        newsletter: false,
         body: if body.trim().is_empty() { vec![Block::Text("(sin texto)".into())] } else { blocks },
         partial: None,
         message_id: None,

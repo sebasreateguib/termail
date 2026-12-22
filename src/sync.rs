@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use jiff::ZonedDateTime;
 
-use crate::app::{Focus, Overlay, SPLASH_TIME, ToastKind};
-use crate::backend::{self, FolderState, MessageState, newsletters_from};
+use crate::app::{Focus, SPLASH_TIME, ToastKind};
+use crate::backend::{self, FolderState, MessageState};
 use crate::model::{Account, Email, Folder};
 use crate::worker::{Event, Request, Worker};
 
@@ -99,12 +99,10 @@ impl crate::app::App {
         let mut app = Self::new(backend::Mailbox {
             account,
             emails: vec![],
-            newsletters: vec![],
-            overview: backend::Overview { now: ZonedDateTime::now(), activity: [0; 14], total_mails: 0, newsletters: None },
+            overview: backend::Overview { now: ZonedDateTime::now(), activity: [0; 14], total_mails: 0 },
         });
         app.worker = Some(worker);
         app.sync = Sync::connecting();
-        app.newsletters_fixed = false;
         app
     }
 
@@ -179,10 +177,6 @@ impl crate::app::App {
                 self.now = o.now;
                 self.activity = o.activity;
                 self.total_mails = o.total_mails;
-                if let Some(n) = o.newsletters {
-                    self.newsletters = n;
-                    self.newsletters_fixed = true;
-                }
             }
             Event::Emails { folder, emails, total, target } => {
                 self.merge(emails);
@@ -194,7 +188,6 @@ impl crate::app::App {
                         self.total_mails = total;
                     }
                 }
-                self.refresh_newsletters();
             }
             Event::Done => {
                 self.sync.phase = Phase::Done;
@@ -283,7 +276,6 @@ impl crate::app::App {
             self.toast("El correo que leías ya no está aquí: cambió fuera de termail", ToastKind::Info);
         }
         self.merge(fresh);
-        self.refresh_newsletters();
     }
 
     /// Pide mirar ya qué cambió en el servidor.
@@ -301,26 +293,6 @@ impl crate::app::App {
         } else {
             self.toast("No hay conexión con el servidor: cierra termail y ábrelo otra vez", ToastKind::Warning);
         }
-    }
-
-    /// Mientras el servidor no dé las newsletters, se agrupan los correos cargados.
-    fn refresh_newsletters(&mut self) {
-        if self.newsletters_fixed {
-            return;
-        }
-        let mut fresh = newsletters_from(&self.emails);
-        for n in &mut fresh {
-            if let Some(old) = self.newsletters.iter().find(|o| o.addr == n.addr) {
-                n.status = old.status;
-                n.marked = old.marked;
-            }
-        }
-        // Si la ventana está abierta, sigue señalando al mismo remitente.
-        if let Overlay::Newsletters(state) = &mut self.overlay {
-            let addr = self.newsletters.get(state.selected).map(|n| n.addr.as_str());
-            state.selected = fresh.iter().position(|n| Some(n.addr.as_str()) == addr).unwrap_or(state.selected).min(fresh.len().saturating_sub(1));
-        }
-        self.newsletters = fresh;
     }
 
     // ── Texto completo ──────────────────────────────────────────────────
@@ -413,8 +385,6 @@ mod tests {
         assert_eq!(app.emails.len(), 17);
         assert!(app.emails.windows(2).all(|w| w[0].received_at >= w[1].received_at), "los más recientes primero");
         assert!(app.sync.synced_at.is_some() && app.sync.status.is_empty());
-        // El mock da sus propias newsletters (con totales inventados): no se recalculan.
-        assert!(app.newsletters_fixed && app.newsletters.iter().any(|n| n.count == 412));
         assert_eq!(app.total_mails, 2341);
 
         // La pantalla de inicio se fue sola, sin que nadie pulsara nada.
@@ -459,7 +429,6 @@ mod tests {
             starred: false,
             labels: vec![],
             attachments: vec![],
-            newsletter: false,
             body: vec![Block::Text("principio".into())],
             partial: None,
             message_id: None,
@@ -471,8 +440,7 @@ mod tests {
         App::new(Mailbox {
             account: account(),
             emails,
-            newsletters: vec![],
-            overview: Overview { now: ZonedDateTime::now(), activity: [0; 14], total_mails: 0, newsletters: None },
+            overview: Overview { now: ZonedDateTime::now(), activity: [0; 14], total_mails: 0 },
         })
     }
 
@@ -585,7 +553,7 @@ mod tests {
             Ok(account())
         }
         async fn overview(&self) -> backend::Result<Overview> {
-            Ok(Overview { now: ZonedDateTime::now(), activity: [0; 14], total_mails: self.list(Folder::Inbox)?.len() as u32, newsletters: None })
+            Ok(Overview { now: ZonedDateTime::now(), activity: [0; 14], total_mails: self.list(Folder::Inbox)?.len() as u32 })
         }
         async fn folders(&self) -> backend::Result<Vec<Folder>> {
             Ok(vec![Folder::Inbox, Folder::Sent, Folder::Trash])

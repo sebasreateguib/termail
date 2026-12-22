@@ -403,7 +403,6 @@ mod tests {
             starred: false,
             labels: vec![],
             attachments: vec![],
-            newsletter: false,
             body: vec![Block::Text("hola".into())],
             partial: None,
             message_id: Some(format!("{uid}@x.com")),
@@ -417,8 +416,7 @@ mod tests {
         let mut app = App::new(Mailbox {
             account: Account { address: "yo@ejemplo.com".into() },
             emails,
-            newsletters: vec![],
-            overview: Overview { now: jiff::ZonedDateTime::now(), activity: [0; 14], total_mails: 0, newsletters: None },
+            overview: Overview { now: jiff::ZonedDateTime::now(), activity: [0; 14], total_mails: 0 },
         });
         app.worker = Some(worker::spawn(Plan { inbox_limit: 0, inbox_chunk: 1, other_limit: 0, ..Plan::default() }, || async { Ok(MockBackend) }));
         app.sync.phase = Phase::Loading;

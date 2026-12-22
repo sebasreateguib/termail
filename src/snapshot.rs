@@ -16,7 +16,7 @@ use crate::app::{App, Focus};
 use crate::ui;
 
 pub const SCENES: &[&str] = &[
-    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "newsletters", "compose", "attach", "forward", "sending", "help", "medium", "connecting", "syncing", "offline",
+    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "compose", "attach", "forward", "sending", "help", "medium", "connecting", "syncing", "offline",
 ];
 
 fn press(app: &mut App, code: KeyCode) {
@@ -61,14 +61,6 @@ fn setup(scene: &str) -> App {
         "search" => {
             press(&mut app, KeyCode::Char('/'));
             typing(&mut app, "rust");
-        }
-        "newsletters" => {
-            press(&mut app, KeyCode::Char('U'));
-            press(&mut app, KeyCode::Char(' '));
-            press(&mut app, KeyCode::Char(' '));
-            press(&mut app, KeyCode::Char(' '));
-            press(&mut app, KeyCode::Char('k'));
-            app.toast = None;
         }
         "compose" => {
             press(&mut app, KeyCode::Char('c'));
