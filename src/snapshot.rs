@@ -16,7 +16,7 @@ use crate::app::{App, Focus};
 use crate::ui;
 
 pub const SCENES: &[&str] = &[
-    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "compose", "attach", "forward", "sending", "files", "help", "medium", "connecting", "syncing", "offline",
+    "splash", "empty", "main", "photo", "newsletter", "screener", "search", "search-all", "compose", "attach", "forward", "sending", "files", "help", "medium", "connecting", "syncing", "offline",
 ];
 
 fn press(app: &mut App, code: KeyCode) {
@@ -59,7 +59,7 @@ fn setup(scene: &str) -> App {
             }
             press(&mut app, KeyCode::Enter);
         }
-        "search" => {
+        "search" | "search-all" => {
             press(&mut app, KeyCode::Char('/'));
             typing(&mut app, "rust");
         }
@@ -130,6 +130,9 @@ fn setup(scene: &str) -> App {
         }
         "offline" => app.sync.phase = crate::sync::Phase::Failed("couldn't connect to imap.gmail.com".into()),
         _ => {}
+    }
+    if scene == "search-all" {
+        app.searchable = Some((4_200, 25_912));
     }
     app.frame = 24;
     app

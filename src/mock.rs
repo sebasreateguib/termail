@@ -501,6 +501,14 @@ impl MailBackend for MockBackend {
         Ok(numbered().into_iter().filter(|e| e.folder == folder && uids.contains(&e.uid)).collect())
     }
 
+    fn searchable(&self) -> Vec<Folder> {
+        vec![]
+    }
+
+    async fn inventory(&self, folder: Folder) -> Result<FolderState> {
+        self.state(folder, u32::MAX, &[]).await
+    }
+
     fn watch(&self, _news: tokio::sync::mpsc::UnboundedSender<()>) {}
 
     async fn set_mark(&self, _folder: Folder, uids: &[u32], _mark: Mark, _on: bool) -> Result<()> {

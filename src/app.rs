@@ -1,5 +1,6 @@
 //! Estado de la aplicación y manejo del teclado.
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -9,12 +10,16 @@ use jiff::ZonedDateTime;
 
 use crate::attachments::{FileAction, Files, PickerState};
 use crate::backend::{Mailbox, Mark};
+use crate::cache::Searcher;
 use crate::changes::Changes;
 use crate::dates;
 pub use crate::compose::{ComposeField, ComposeState};
 use crate::model::{Account, Block, Email, Folder, Label, Tab};
-use crate::sync::{FullTexts, Sync};
-use crate::worker::Worker;
+use crate::sync::{FullTexts, Phase, Sync};
+use crate::worker::{Request, Worker};
+
+/// Puntuación de los resultados que solo tienen la palabra en el texto: van los últimos.
+const IN_BODY: i32 = -1000;
 
 /// Tiempo que tienes para deshacer un envío.
 pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
@@ -38,9 +43,16 @@ pub enum SidebarItem {
     Label(Label),
 }
 
+pub enum Hit {
+    /// El `id` de uno de los que hay en las listas: su posición puede cambiar con la
+    /// búsqueda abierta.
+    Listed(u64),
+    /// Uno que solo está guardado en el equipo. Sin su texto.
+    Stored(Box<Email>),
+}
+
 pub struct SearchHit {
-    /// Su `id`: la posición en la lista puede cambiar con la búsqueda abierta.
-    pub email: u64,
+    pub email: Hit,
     pub score: i32,
     pub from_hits: Vec<usize>,
     pub subject_hits: Vec<usize>,
@@ -96,6 +108,10 @@ pub struct App {
     pub fulltext: FullTexts,
     /// Los cambios del usuario que van camino del servidor.
     pub changes: Changes,
+    /// Para buscar en todo el correo guardado, si hay una cuenta real.
+    pub searcher: Option<Searcher>,
+    /// Cuántos correos se pueden buscar ahí y cuántos hay, si ya se sabe.
+    pub searchable: Option<(u32, u32)>,
     /// Los adjuntos que se están descargando.
     pub files: Files,
     /// El último identificador local que se dio a un correo.
@@ -147,6 +163,8 @@ impl App {
             sync: Sync::demo(),
             fulltext: FullTexts::default(),
             changes: Changes::default(),
+            searcher: None,
+            searchable: None,
             files: Files::default(),
             last_email_id,
             sidebar,
@@ -494,6 +512,40 @@ impl App {
         self.overlay = Overlay::Search(state);
     }
 
+    /// Qué parte del correo se puede buscar, de 0 a 100, mientras se descarga el resto.
+    pub fn search_progress(&self) -> Option<u32> {
+        let (stored, total) = self.searchable.filter(|(stored, total)| stored < total)?;
+        let online = self.sync.phase == Phase::Done && self.sync.trouble.is_none();
+        online.then(|| (u64::from(stored) * 100 / u64::from(total)) as u32)
+    }
+
+    /// El correo de un resultado. `None` si ya no está.
+    pub fn hit_email<'a>(&'a self, hit: &'a SearchHit) -> Option<&'a Email> {
+        match &hit.email {
+            Hit::Listed(id) => self.emails.iter().find(|e| e.id == *id),
+            Hit::Stored(e) => Some(e),
+        }
+    }
+
+    /// Abre un resultado. Si no estaba en las listas, lo lee del equipo y lo añade.
+    fn open_hit(&mut self, hit: &SearchHit) {
+        let (folder, uid) = match &hit.email {
+            Hit::Listed(id) => return self.jump_to(*id),
+            Hit::Stored(e) => (e.folder, e.uid),
+        };
+        if !self.emails.iter().any(|e| (e.folder, e.uid) == (folder, uid))
+            && let Some(email) = self.searcher.as_ref().and_then(|s| s.email(folder, uid))
+        {
+            self.merge(vec![email]);
+            if let Some(worker) = &self.worker {
+                worker.request(Request::Track { folder, uid });
+            }
+        }
+        // Si ya no está guardado, `jump_to` lo dice.
+        let id = self.emails.iter().find(|e| (e.folder, e.uid) == (folder, uid)).map_or(0, |e| e.id);
+        self.jump_to(id);
+    }
+
     fn run_search(&self, state: &mut SearchState) {
         let q = state.query.trim();
         let mut results = Vec::new();
@@ -504,7 +556,7 @@ impl App {
                 continue;
             }
             if q.is_empty() {
-                results.push(SearchHit { email: e.id, score: 0, from_hits: vec![], subject_hits: vec![], in_body: false });
+                results.push(SearchHit { email: Hit::Listed(e.id), score: 0, from_hits: vec![], subject_hits: vec![], in_body: false });
                 continue;
             }
             let from = fuzzy::fuzzy_match(q, &e.from);
@@ -512,18 +564,43 @@ impl App {
             if from.is_some() || subject.is_some() {
                 let score = from.as_ref().map_or(i32::MIN, |m| m.0).max(subject.as_ref().map_or(i32::MIN, |m| m.0));
                 results.push(SearchHit {
-                    email: e.id,
+                    email: Hit::Listed(e.id),
                     score,
                     from_hits: from.map(|m| m.1).unwrap_or_default(),
                     subject_hits: subject.map(|m| m.1).unwrap_or_default(),
                     in_body: false,
                 });
             } else if fuzzy::contains(&plain_text(e), q) {
-                results.push(SearchHit { email: e.id, score: -1000, from_hits: vec![], subject_hits: vec![], in_body: true });
+                results.push(SearchHit { email: Hit::Listed(e.id), score: IN_BODY, from_hits: vec![], subject_hits: vec![], in_body: true });
             }
         }
 
-        results.sort_by_key(|h| std::cmp::Reverse(h.score));
+        // Del resto del correo, lo que tenga esas palabras.
+        let found = self.searcher.as_ref().map(|s| s.search(q)).unwrap_or_default();
+        let listed: HashMap<(Folder, u32), u64> = self.emails.iter().map(|e| ((e.folder, e.uid), e.id)).collect();
+        let already: HashSet<u64> = results.iter().filter_map(|h| if let Hit::Listed(id) = h.email { Some(id) } else { None }).collect();
+        for f in found {
+            let e = f.email;
+            let id = listed.get(&(e.folder, e.uid)).copied();
+            // Los que se acaban de mover aún salen aquí en su sitio de antes.
+            if id.is_some_and(|id| already.contains(&id)) || self.changes.is_gone(e.folder, e.uid) {
+                continue;
+            }
+            let from = fuzzy::fuzzy_match(q, &e.from);
+            let subject = fuzzy::fuzzy_match(q, &e.subject);
+            let score = from.as_ref().map_or(IN_BODY, |m| m.0).max(subject.as_ref().map_or(IN_BODY, |m| m.0));
+            results.push(SearchHit {
+                email: id.map_or_else(|| Hit::Stored(Box::new(e)), Hit::Listed),
+                // Una palabra en el remitente y otra en el asunto: vale más que en el texto.
+                score: if f.in_header { score.max(0) } else { score },
+                from_hits: from.map(|m| m.1).unwrap_or_default(),
+                subject_hits: subject.map(|m| m.1).unwrap_or_default(),
+                in_body: !f.in_header && score == IN_BODY,
+            });
+        }
+
+        // A igual puntuación, lo más reciente.
+        results.sort_by_cached_key(|h| std::cmp::Reverse((h.score, self.hit_email(h).map(|e| e.received_at))));
         state.results = results;
         state.selected = 0;
     }
@@ -534,7 +611,7 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Enter => {
                 if let Some(hit) = state.results.get(state.selected) {
-                    self.jump_to(hit.email);
+                    self.open_hit(hit);
                 }
                 return;
             }

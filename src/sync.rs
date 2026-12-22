@@ -215,6 +215,7 @@ impl crate::app::App {
                 self.sync.synced_at = Some(Instant::now());
             }
             Event::Folder { folder, messages, gone } => self.apply_folder(folder, &messages, &gone),
+            Event::Searchable { stored, total } => self.searchable = Some((stored, total)),
             Event::Synced => {
                 self.sync.synced_at = Some(Instant::now());
                 self.sync.trouble = None;
@@ -552,6 +553,8 @@ mod tests {
         down: bool,
         /// Cuántas veces se volvió a numerar cada carpeta.
         renumbered: u32,
+        /// Los uid que el servidor no sabe dar.
+        poison: Vec<u32>,
         news: Option<UnboundedSender<()>>,
     }
 
@@ -603,9 +606,18 @@ mod tests {
             Ok(FolderState { messages, total: all.len() as u32, validity: 1 + self.0.lock().unwrap().renumbered })
         }
         async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> backend::Result<Vec<Email>> {
+            if uids.iter().any(|u| self.0.lock().unwrap().poison.contains(u)) {
+                return Err(BackendError("respuesta ilegible".into()));
+            }
             let found = self.list(folder)?.into_iter().filter(|e| uids.contains(&e.uid)).collect();
             self.edit(|s| s.downloaded.extend(uids));
             Ok(found)
+        }
+        fn searchable(&self) -> Vec<Folder> {
+            vec![Folder::Inbox, Folder::Sent, Folder::Archive]
+        }
+        async fn inventory(&self, folder: Folder) -> backend::Result<FolderState> {
+            self.state(folder, u32::MAX, &[]).await
         }
         fn watch(&self, news: UnboundedSender<()>) {
             self.edit(|s| s.news = Some(news));
@@ -857,13 +869,20 @@ mod tests {
 
     /// Abre termail como lo hace `main`: con lo guardado y conectándose por detrás.
     fn open_app(server: &FakeServer, dir: &TempDir) -> App {
-        let (cache, saved) = dir.open("yo@ejemplo.com", 100);
+        open_with(server, dir, Plan::default())
+    }
+
+    fn open_with(server: &FakeServer, dir: &TempDir, plan: Plan) -> App {
+        let (cache, saved) = dir.open("yo@ejemplo.com", plan.keep());
+        let searcher = cache.searcher();
         let s = server.clone();
-        let worker = worker::spawn_with(Plan::default(), Some(cache), cache::uids_of(&saved.emails), move || async move {
+        let worker = worker::spawn_with(plan, Some(cache), cache::uids_of(&saved.emails), move || async move {
             if s.0.lock().unwrap().down { Err(BackendError("sin red".into())) } else { Ok(s) }
         });
         let mut app = App::connecting(account(), worker);
         app.restore(saved);
+        app.searchable = searcher.as_ref().and_then(cache::Searcher::coverage);
+        app.searcher = searcher;
         app
     }
 
@@ -975,5 +994,132 @@ mod tests {
         assert_eq!(app.emails.iter().map(|e| e.subject.as_str()).collect::<Vec<_>>(), vec!["Otro correo"]);
         app.shutdown();
         assert_eq!(dir.emails().iter().map(|e| e.subject.clone()).collect::<Vec<_>>(), vec!["Otro correo"]);
+    }
+
+    // ── Buscar en todo el correo ────────────────────────────────────────
+
+    /// Listas cortas y tandas pequeñas, sin descansos.
+    fn quick() -> Plan {
+        Plan { inbox_limit: 8, inbox_chunk: 8, other_limit: 2, search_chunk: 7, search_pause: Duration::ZERO, ..Plan::default() }
+    }
+
+    /// 40 correos en la bandeja (el 1 es el más antiguo) y 5 archivados.
+    fn big_server() -> FakeServer {
+        let mut emails: Vec<Email> = (1..=40).map(|n| email(n, Folder::Inbox, 1000 - i64::from(n))).collect();
+        emails.extend((101..=105).map(|n| email(n, Folder::Archive, 5000 - i64::from(n))));
+        emails[2].subject = "Contrato del piso".into();
+        emails[41].body = vec![Block::Text("la clave del armario es roja".into())];
+        FakeServer::with(emails)
+    }
+
+    fn all_searchable(app: &mut App, n: u32) {
+        tick_until(app, |a| a.searchable == Some((n, n)));
+    }
+
+    fn search(app: &mut App, q: &str) -> Vec<u32> {
+        app.splash = None;
+        press(app, KeyCode::Char('/'));
+        q.chars().for_each(|c| press(app, KeyCode::Char(c)));
+        let Overlay::Search(s) = &app.overlay else { panic!("no se abrió la búsqueda") };
+        s.results.iter().filter_map(|h| app.hit_email(h)).map(|e| e.uid).collect()
+    }
+
+    use crate::app::Overlay;
+
+    #[test]
+    fn all_the_mail_can_be_searched_and_opened() {
+        let dir = TempDir::new();
+        let server = big_server();
+        let mut app = open_with(&server, &dir, quick());
+        all_searchable(&mut app, 45);
+        assert!(app.emails.len() < 45, "las listas siguen siendo cortas");
+        assert_eq!(app.search_progress(), None);
+
+        // Uno antiguo de la bandeja: se abre, y lo que se hace con él llega al servidor.
+        assert_eq!(search(&mut app, "contrato"), vec![3]);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.focus, app.current().unwrap().uid), (Focus::Reader, 3));
+        assert!(!app.current().unwrap().body.is_empty());
+        press(&mut app, KeyCode::Char('s'));
+        tick_until(&mut app, |a| a.changes.in_flight() == 0);
+        assert!(server.list(Folder::Inbox).unwrap().iter().any(|e| e.uid == 3 && e.starred));
+
+        // Y lo que le pase fuera se ve aquí, como con los demás.
+        server.edit(|s| s.emails.iter_mut().filter(|e| e.uid == 3).for_each(|e| e.starred = false));
+        press(&mut app, KeyCode::Esc);
+        refresh(&mut app);
+        assert!(!app.emails.iter().find(|e| e.uid == 3).unwrap().starred);
+
+        // Un archivado, por palabras sueltas de su texto.
+        assert_eq!(search(&mut app, "roja clave"), vec![102]);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.current().unwrap().uid, app.current_view()), (102, SidebarItem::Folder(Folder::Archive)));
+        app.shutdown();
+    }
+
+    #[test]
+    fn words_spread_through_a_listed_email_are_found_too() {
+        let dir = TempDir::new();
+        let server = big_server();
+        server.edit(|s| s.emails[39].body = vec![Block::Text("nos vemos el martes en la oficina nueva".into())]);
+        let mut app = open_with(&server, &dir, quick());
+        all_searchable(&mut app, 45);
+        assert!(app.emails.iter().any(|e| e.uid == 40));
+        assert_eq!(search(&mut app, "oficina martes"), vec![40]);
+        app.shutdown();
+    }
+
+    #[test]
+    fn the_next_time_it_only_downloads_what_is_missing() {
+        let dir = TempDir::new();
+        let server = big_server();
+        let mut app = open_with(&server, &dir, quick());
+        all_searchable(&mut app, 45);
+        app.shutdown();
+        server.edit(|s| {
+            s.downloaded.clear();
+            s.emails.retain(|e| e.uid != 3);
+            s.emails.push(email(41, Folder::Inbox, 1));
+        });
+        let mut app = open_with(&server, &dir, quick());
+        // Antes de conectar ya se puede buscar en todo.
+        assert_eq!(app.searchable, Some((45, 45)));
+        assert_eq!(search(&mut app, "roja"), vec![102]);
+        press(&mut app, KeyCode::Esc);
+        loaded(&mut app);
+        tick_until(&mut app, |a| a.searcher.as_ref().unwrap().search("contrato").is_empty());
+        app.shutdown();
+        assert_eq!(server.0.lock().unwrap().downloaded, vec![41]);
+    }
+
+    #[test]
+    fn an_interrupted_download_continues_where_it_was() {
+        let dir = TempDir::new();
+        let server = big_server();
+        let mut app = open_with(&server, &dir, Plan { search_pause: Duration::from_millis(40), ..quick() });
+        tick_until(&mut app, |a| a.searchable.is_some_and(|(stored, _)| stored > 15 && stored < 45));
+        assert!(app.search_progress().is_some_and(|p| p < 100));
+        app.shutdown();
+        let mut app = open_with(&server, &dir, quick());
+        all_searchable(&mut app, 45);
+        app.shutdown();
+        let mut downloaded = server.0.lock().unwrap().downloaded.clone();
+        let count = downloaded.len();
+        downloaded.sort();
+        downloaded.dedup();
+        assert_eq!((downloaded.len(), count), (45, 45), "ninguno se descargó dos veces");
+    }
+
+    #[test]
+    fn one_unreadable_email_does_not_stop_the_rest() {
+        let dir = TempDir::new();
+        let server = big_server();
+        server.edit(|s| s.poison = vec![20]);
+        let mut app = open_with(&server, &dir, Plan { retry: Duration::from_millis(1), ..quick() });
+        // Todos menos los de la tanda del 20, y no dice que estén todos.
+        tick_until(&mut app, |a| a.searchable.is_some_and(|(stored, total)| total == 45 && stored == 38));
+        assert_eq!(search(&mut app, "roja"), vec![102]);
+        assert!(app.searchable.unwrap().0 < 45);
+        app.shutdown();
     }
 }

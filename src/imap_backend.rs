@@ -617,6 +617,32 @@ async fn fetch_state(session: &mut ImapSession, remote: &str, folder: Folder, li
     Ok(FolderState { messages, total, validity })
 }
 
+/// Todos los mensajes de una carpeta con sus marcas. Son unas pocas búsquedas que solo
+/// devuelven números: mucho menos que pedir las marcas de cada uno.
+///
+/// `inside_all`: la carpeta es «Todos», y solo interesan los archivados.
+async fn fetch_inventory(session: &mut ImapSession, remote: &str, folder: Folder, inside_all: bool) -> Result<FolderState> {
+    let opened = session.examine(remote).await.map_err(be)?;
+    let (total, validity) = (opened.exists, opened.uid_validity.unwrap_or(0));
+    if total == 0 {
+        return Ok(FolderState { messages: vec![], total, validity });
+    }
+    let which = if inside_all { "X-GM-RAW \"-in:inbox -in:sent -in:drafts\"" } else { "ALL" };
+    let all = session.uid_search(which).await.map_err(be)?;
+    // Faltan demasiados: la respuesta no es de fiar, y creérsela borraría lo guardado.
+    if !inside_all && (all.len() as u32).saturating_add(JUST_ARRIVED) < total {
+        return Err(BackendError("the server didn't return the messages in the folder".into()));
+    }
+    let unread = session.uid_search("UNSEEN").await.map_err(be)?;
+    let starred = session.uid_search("FLAGGED").await.map_err(be)?;
+    let tabs = if folder == Folder::Inbox { search_tabs(session).await? } else { HashMap::new() };
+    let messages: Vec<MessageState> = all
+        .into_iter()
+        .map(|uid| MessageState { uid, unread: unread.contains(&uid), starred: starred.contains(&uid), tab: tabs.get(&uid).copied().unwrap_or_default() })
+        .collect();
+    Ok(FolderState { total: messages.len() as u32, messages, validity })
+}
+
 /// (sin leer, destacado)
 fn marks(f: &Fetch) -> (bool, bool) {
     let flags: Vec<_> = f.flags().collect();
@@ -758,7 +784,7 @@ impl MailBackend for ImapBackend {
     }
 
     async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text> {
-        let remote = self.remote_of(folder).ok_or_else(|| BackendError(format!("{} doesn't exist in this account", folder.name())))?;
+        let remote = self.location_of(folder)?;
         let mut c = self.session().await?;
         let session = &mut c.session;
         session.examine(remote).await.map_err(be)?;
@@ -803,6 +829,17 @@ impl MailBackend for ImapBackend {
             with_texts(session, &fetched, folder, &self.address).await
         })
         .await
+    }
+
+    fn searchable(&self) -> Vec<Folder> {
+        // Los archivados no tienen carpeta en Gmail: son los de «Todos» que no están en otra.
+        [Folder::Inbox, Folder::Sent, Folder::Archive, Folder::Drafts].into_iter().filter(|&f| self.location_of(f).is_ok()).collect()
+    }
+
+    async fn inventory(&self, folder: Folder) -> Result<FolderState> {
+        let remote = self.location_of(folder)?;
+        let inside_all = folder == Folder::Archive && self.remote_of(folder).is_none();
+        self.query(FETCH_TIMEOUT, async |session| fetch_inventory(session, remote, folder, inside_all).await).await
     }
 
     fn watch(&self, news: UnboundedSender<()>) {
@@ -1247,6 +1284,35 @@ mod tests {
             // Un mensaje que no existe da un error, no se queda colgado, y la sesión sigue valiendo.
             assert!(b.attachment(Folder::Inbox, u32::MAX - 1, &[1]).await.is_err());
             assert!(b.state(Folder::Inbox, 1, &[]).await.is_ok());
+            b.close().await;
+        });
+    }
+
+    #[test]
+    #[ignore = "usa la cuenta real y la red (solo lectura)"]
+    fn real_account_inventory_covers_all_the_mail() {
+        let creds = crate::credentials::load_real_default().unwrap().expect("inicia sesión con `termail login` antes");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let b = ImapBackend::connect(&creds).await.unwrap();
+            let mut total = 0;
+            for folder in b.searchable() {
+                let started = Instant::now();
+                let all = b.inventory(folder).await.unwrap();
+                total += all.total;
+                let count = |f: &dyn Fn(&MessageState) -> bool| all.messages.iter().filter(|m| f(m)).count();
+                println!("{:8} {:>6} correos, {} sin leer, {} destacados, en {:.1?}", folder.name(), all.total, count(&|m| m.unread), count(&|m| m.starred), started.elapsed());
+                assert_eq!(all.total as usize, all.messages.len());
+                // Una tanda de los más recientes, como en la descarga de verdad.
+                let mut uids: Vec<u32> = all.messages.iter().map(|m| m.uid).collect();
+                uids.sort_unstable_by_key(|&u| std::cmp::Reverse(u));
+                uids.truncate(25);
+                let started = Instant::now();
+                let emails = b.emails_by_uid(folder, &uids).await.unwrap();
+                println!("         una tanda de {} en {:.1?}", emails.len(), started.elapsed());
+                assert_eq!(emails.len(), uids.len());
+            }
+            println!("en total, {total} correos para buscar");
             b.close().await;
         });
     }

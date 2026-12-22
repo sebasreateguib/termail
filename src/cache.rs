@@ -1,5 +1,8 @@
 //! Los correos ya descargados, guardados en el equipo (SQLite), para que termail abra
-//! al instante y se puedan leer sin conexión.
+//! al instante, se puedan leer sin conexión y se pueda buscar en todos.
+//!
+//! Hay dos clases: los que salen en las listas (`listed`), que son los más recientes, y
+//! el resto del correo, que solo sale al buscar ([`Searcher`]).
 //!
 //! Es solo una copia: manda el servidor. Lo escribe el hilo del worker, y únicamente con
 //! lo que el servidor ya dijo o confirmó. Por eso un fallo aquí nunca es grave: lo que
@@ -16,7 +19,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
-use rusqlite::{Connection, ErrorCode, Row, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
 
 use crate::backend::{Mark, MessageState};
 use crate::model::{Attachment, Block, Email, Folder, Tab};
@@ -24,21 +27,33 @@ use crate::model::{Attachment, Block, Email, Folder, Tab};
 type Result<T> = rusqlite::Result<T>;
 
 /// Si cambia lo que se guarda, se sube: la caché vieja se tira y se descarga de nuevo.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const FILE: &str = "mail.db";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- Los uid solo valen mientras no cambie `validity` (UIDVALIDITY).
 CREATE TABLE folders (folder TEXT PRIMARY KEY, validity INTEGER NOT NULL);
+-- `id` crece con la fecha (ver `date_id`): buscar «lo más reciente» es recorrer el índice
+-- al revés. `body` va al final para no leerlo cuando solo se quiere lo demás.
 CREATE TABLE messages (
+    id INTEGER PRIMARY KEY, listed INTEGER NOT NULL,
     folder TEXT NOT NULL, uid INTEGER NOT NULL, tab TEXT NOT NULL,
     unread INTEGER NOT NULL, starred INTEGER NOT NULL, received_at INTEGER NOT NULL,
     sender TEXT NOT NULL, addr TEXT NOT NULL, recipients TEXT NOT NULL,
-    subject TEXT NOT NULL, preview TEXT NOT NULL, body TEXT NOT NULL, partial INTEGER,
-    attachments TEXT NOT NULL, message_id TEXT, in_reply_to TEXT,
-    PRIMARY KEY (folder, uid)
-);";
+    subject TEXT NOT NULL, preview TEXT NOT NULL, partial INTEGER,
+    attachments TEXT NOT NULL, message_id TEXT, in_reply_to TEXT, body TEXT NOT NULL,
+    UNIQUE (folder, uid)
+);
+CREATE INDEX listed ON messages (id) WHERE listed;
+-- Solo el índice, sin otra copia del texto. Sin tildes: «lucia» encuentra «Lucía».
+CREATE VIRTUAL TABLE search USING fts5(
+    sender, subject, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2', prefix='2 3'
+);
+CREATE TRIGGER forget AFTER DELETE ON messages BEGIN DELETE FROM search WHERE rowid = old.id; END;";
+
+/// Cuántos resultados se miran como mucho en cada búsqueda.
+const MAX_HITS: u32 = 300;
 
 /// Lo que había guardado al arrancar.
 #[derive(Default)]
@@ -50,6 +65,20 @@ pub struct Saved {
 
 pub struct Cache {
     db: Connection,
+    path: PathBuf,
+}
+
+/// Busca en todo lo guardado. Lo usa la interfaz, con su propia conexión de solo
+/// lectura: no espera al hilo del worker, ni este a ella.
+pub struct Searcher {
+    db: Connection,
+}
+
+/// Un correo encontrado, sin su texto (se lee al abrirlo).
+pub struct Found {
+    pub email: Email,
+    /// Las palabras están en el remitente o el asunto, no solo en el texto.
+    pub in_header: bool,
 }
 
 /// La carpeta de cachés del sistema: no entra en las copias de seguridad.
@@ -125,23 +154,27 @@ impl Cache {
         // De otra versión o de otra cuenta: no sirve.
         if owner.as_deref() != Some(address) {
             let tx = db.transaction()?;
-            tx.execute_batch("DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS folders; DROP TABLE IF EXISTS messages;")?;
+            tx.execute_batch("DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS folders; DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS search;")?;
             tx.execute_batch(SCHEMA)?;
             tx.execute("INSERT INTO meta VALUES ('account', ?1)", [address])?;
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.commit()?;
         }
-        Ok(Self { db })
+        Ok(Self { db, path })
     }
 
     fn load(&mut self, keep: u32) -> Result<Saved> {
-        self.db.execute(
-            "DELETE FROM messages WHERE folder NOT IN (SELECT folder FROM folders) OR rowid IN (
-                SELECT id FROM (SELECT rowid AS id, row_number() OVER (PARTITION BY folder, tab ORDER BY received_at DESC, uid DESC) AS n FROM messages)
-                WHERE n > ?1)",
-            [keep],
-        )?;
-        let mut query = self.db.prepare("SELECT * FROM messages ORDER BY received_at DESC")?;
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE messages SET listed = 0 WHERE id IN (
+                    SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY folder, tab ORDER BY id DESC) AS n FROM messages WHERE listed)
+                    WHERE n > ?1)",
+                [keep],
+            )?;
+            // En la papelera y el spam no se busca: lo que ya no sale en la lista sobra.
+            tx.execute("DELETE FROM messages WHERE (NOT listed AND folder IN ('trash', 'spam')) OR folder NOT IN (SELECT folder FROM folders)", [])
+        })?;
+        let mut query = self.db.prepare("SELECT * FROM messages WHERE listed ORDER BY id DESC")?;
         let rows = query.query_map([], |r| Ok(email_from(r)))?;
         // Una fila que no se entienda se salta: se descargará otra vez.
         let emails = rows.filter_map(|r| r.and_then(|e| e).transpose()).collect::<Result<_>>()?;
@@ -178,11 +211,33 @@ impl Cache {
         });
     }
 
+    /// Guarda correos que salen en las listas.
     pub fn add(&mut self, emails: &[Email]) {
-        let _ = self.write(|tx| {
-            let mut insert = tx.prepare("INSERT OR REPLACE INTO messages VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)")?;
+        let _ = self.insert(emails, true);
+    }
+
+    /// Guarda correos que solo salen al buscar. Los que ya estaban se quedan como están.
+    /// Aquí sí importa si falla: se volvería a descargar lo mismo sin parar.
+    pub fn add_for_search(&mut self, emails: &[Email]) -> Result<()> {
+        self.insert(emails, false)
+    }
+
+    fn insert(&mut self, emails: &[Email], listed: bool) -> Result<()> {
+        self.write(|tx| {
+            let mut exists = tx.prepare("SELECT 1 FROM messages WHERE folder = ?1 AND uid = ?2")?;
+            let mut delete = tx.prepare("DELETE FROM messages WHERE folder = ?1 AND uid = ?2")?;
+            let mut insert = tx.prepare("INSERT INTO messages VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)")?;
             for e in emails.iter().filter(|e| e.uid != 0) {
+                let key = params![folder_key(e.folder), e.uid];
+                if listed {
+                    delete.execute(key)?;
+                } else if exists.exists(key)? {
+                    continue;
+                }
+                let id = date_id(tx, e)?;
                 insert.execute(params![
+                    id,
+                    listed,
                     folder_key(e.folder),
                     e.uid,
                     tab_key(e.tab),
@@ -194,15 +249,52 @@ impl Cache {
                     e.to,
                     e.subject,
                     e.preview,
-                    body_text(&e.body),
                     e.partial,
                     attachments_text(&e.attachments),
                     e.message_id,
                     e.in_reply_to,
+                    body_text(&e.body),
                 ])?;
+                index(tx, id, &format!("{} {}", e.from, e.addr), &e.subject, &e.body)?;
             }
             Ok(())
-        });
+        })
+    }
+
+    /// Los que ya están guardados de entre estos: pasan a salir en las listas y no hace
+    /// falta descargarlos.
+    pub fn list(&mut self, folder: Folder, uids: &[u32]) -> Vec<Email> {
+        self.write(|tx| {
+            let mut update = tx.prepare("UPDATE messages SET listed = 1 WHERE folder = ?1 AND uid = ?2 RETURNING *")?;
+            let mut out = vec![];
+            for uid in uids {
+                out.extend(update.query_row(params![folder_key(folder), uid], email_from).optional()?.flatten());
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Compara lo guardado de una carpeta con todo lo que hay en ella: quita lo que ya no
+    /// está y pone las marcas al día. Devuelve los uid que faltan por guardar.
+    pub fn reconcile(&mut self, folder: Folder, all: &[MessageState]) -> Result<Vec<u32>> {
+        let stored: HashSet<u32> =
+            self.db.prepare("SELECT uid FROM messages WHERE folder = ?1")?.query_map([folder_key(folder)], |r| r.get(0))?.collect::<Result<_>>()?;
+        let there: HashSet<u32> = all.iter().map(|m| m.uid).collect();
+        self.remove(folder, stored.difference(&there).copied());
+        self.update(folder, all);
+        Ok(there.difference(&stored).copied().collect())
+    }
+
+    /// Anota cuántos correos hay en total, para decir cuánto falta por guardar.
+    pub fn set_search_total(&mut self, total: u32) {
+        let _ = self.db.execute("INSERT OR REPLACE INTO meta VALUES ('search_total', ?1)", [total.to_string()]);
+    }
+
+    pub fn searcher(&self) -> Option<Searcher> {
+        let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+        db.busy_timeout(Duration::from_millis(200)).ok()?;
+        Some(Searcher { db })
     }
 
     /// Pone las marcas y pestañas como las dice el servidor.
@@ -244,13 +336,15 @@ impl Cache {
     }
 
     /// El servidor movió estos mensajes. Solo se conservan los que dijo a qué uid fueron.
-    pub fn move_to(&mut self, from: Folder, uids: &[u32], to: Folder, pairs: &[(u32, u32)]) {
+    /// `listed`: si la carpeta de destino es de las que salen en las listas.
+    pub fn move_to(&mut self, from: Folder, uids: &[u32], to: Folder, pairs: &[(u32, u32)], listed: bool) {
         let _ = self.write(|tx| {
-            let mut update = tx.prepare("UPDATE OR REPLACE messages SET folder = ?3, uid = ?4 WHERE folder = ?1 AND uid = ?2")?;
-            for (old, new) in pairs {
-                update.execute(params![folder_key(from), old, folder_key(to), new])?;
-            }
+            let mut update = tx.prepare("UPDATE messages SET folder = ?3, uid = ?4, listed = ?5 WHERE folder = ?1 AND uid = ?2")?;
             let mut delete = tx.prepare("DELETE FROM messages WHERE folder = ?1 AND uid = ?2")?;
+            for (old, new) in pairs.iter().filter(|(old, new)| (from, old) != (to, new)) {
+                delete.execute(params![folder_key(to), new])?;
+                update.execute(params![folder_key(from), old, folder_key(to), new, listed])?;
+            }
             for uid in uids.iter().filter(|u| !pairs.iter().any(|(old, _)| old == *u)) {
                 delete.execute(params![folder_key(from), uid])?;
             }
@@ -260,10 +354,16 @@ impl Cache {
 
     /// El texto entero de un correo que se guardó cortado.
     pub fn set_text(&mut self, folder: Folder, uid: u32, body: &[Block], preview: &str) {
-        let _ = self.db.execute(
-            "UPDATE messages SET body = ?3, preview = ?4, partial = NULL WHERE folder = ?1 AND uid = ?2",
-            params![folder_key(folder), uid, body_text(body), preview],
-        );
+        let _ = self.write(|tx| {
+            let row = tx.query_row(
+                "UPDATE messages SET body = ?3, preview = ?4, partial = NULL WHERE folder = ?1 AND uid = ?2 RETURNING id, sender || ' ' || addr, subject",
+                params![folder_key(folder), uid, body_text(body), preview],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            );
+            let (id, sender, subject) = row?;
+            tx.execute("DELETE FROM search WHERE rowid = ?1", [id])?;
+            index(tx, id, &sender, &subject, body)
+        });
     }
 
     /// Guarda las cifras del resumen, con el día al que corresponden.
@@ -286,6 +386,77 @@ impl Cache {
         tx.commit()?;
         Ok(out)
     }
+}
+
+impl Searcher {
+    /// Los más recientes que tienen todas las palabras (vale el principio de cada una).
+    pub fn search(&self, query: &str) -> Vec<Found> {
+        self.try_search(query).unwrap_or_default()
+    }
+
+    fn try_search(&self, query: &str) -> Result<Vec<Found>> {
+        let Some(words) = fts_query(query) else { return Ok(vec![]) };
+        let mut ids = self.db.prepare_cached("SELECT rowid FROM search WHERE search MATCH ?1 ORDER BY rowid DESC LIMIT ?2")?;
+        let mut run = |q: &str| -> Result<Vec<i64>> { ids.query_map(params![q, MAX_HITS], |r| r.get(0))?.collect() };
+        let header = run(&format!("{{sender subject}} : ({words})"))?;
+        let anywhere = run(&words)?;
+
+        let in_header: HashSet<i64> = header.iter().copied().collect();
+        let rest = anywhere.into_iter().filter(|id| !in_header.contains(id));
+        // Sin `body`: puede ser largo, y para la lista de resultados no hace falta.
+        let mut row = self.db.prepare_cached(
+            "SELECT folder, uid, tab, unread, starred, received_at, sender, addr, recipients, subject, preview, partial, attachments,
+                    message_id, in_reply_to, '[]' AS body FROM messages WHERE id = ?1 AND folder NOT IN ('trash', 'spam')",
+        )?;
+        let mut out = Vec::new();
+        for (id, in_header) in header.iter().map(|&id| (id, true)).chain(rest.map(|id| (id, false))) {
+            if let Some(email) = row.query_row([id], email_from).optional()?.flatten() {
+                out.push(Found { email, in_header });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Un correo entero.
+    pub fn email(&self, folder: Folder, uid: u32) -> Option<Email> {
+        self.db.query_row("SELECT * FROM messages WHERE folder = ?1 AND uid = ?2", params![folder_key(folder), uid], email_from).ok().flatten()
+    }
+
+    /// (cuántos correos se pueden buscar, cuántos hay). `None` si aún no se sabe.
+    pub fn coverage(&self) -> Option<(u32, u32)> {
+        let total: String = self.db.query_row("SELECT value FROM meta WHERE key = 'search_total'", [], |r| r.get(0)).ok()?;
+        let stored = self.db.query_row("SELECT count(*) FROM messages WHERE folder NOT IN ('trash', 'spam')", [], |r| r.get(0)).ok()?;
+        Some((stored, total.parse().ok()?))
+    }
+}
+
+/// `rust "fer` → `"rust"* "fer"*`: cada palabra entre comillas, para que nada de lo que
+/// se escriba se tome como parte del lenguaje de búsqueda.
+fn fts_query(typed: &str) -> Option<String> {
+    let words: Vec<String> = typed
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Un número para la fila que crece con la fecha: los segundos y, detrás, sitio para
+/// distinguir los correos que llegaron en el mismo.
+fn date_id(tx: &rusqlite::Transaction, e: &Email) -> Result<i64> {
+    let first = (e.received_at.as_second().max(0) << 20) | i64::from(e.uid & 0xF_FFFF);
+    let mut taken = tx.prepare_cached("SELECT 1 FROM messages WHERE id = ?1")?;
+    let mut id = first;
+    while taken.exists([id])? {
+        id += 1;
+    }
+    Ok(id)
+}
+
+fn index(tx: &rusqlite::Transaction, id: i64, sender: &str, subject: &str, body: &[Block]) -> Result<()> {
+    let text = body.iter().map(crate::compose::block_text).collect::<Vec<_>>().join("\n");
+    tx.prepare_cached("INSERT INTO search (rowid, sender, subject, body) VALUES (?1, ?2, ?3, ?4)")?.execute(params![id, sender, subject, text])?;
+    Ok(())
 }
 
 /// Crea la carpeta y el archivo de forma que solo los lea el usuario. SQLite crea los
@@ -478,7 +649,7 @@ pub mod tests {
         c.set_mark(Folder::Inbox, &[1], Mark::Seen, true);
         c.set_mark(Folder::Inbox, &[1], Mark::Flagged, true);
         // Del 3 el servidor no dijo el uid nuevo: se olvida, ya se descargará.
-        c.move_to(Folder::Inbox, &[2, 3], Folder::Trash, &[(2, 90)]);
+        c.move_to(Folder::Inbox, &[2, 3], Folder::Trash, &[(2, 90)], true);
         c.set_text(Folder::Inbox, 1, &[Block::Text("entero".into())], "entero");
         c.update(Folder::Inbox, &[MessageState { uid: 4, unread: false, starred: true, tab: Tab::Social }]);
         drop(c);
@@ -502,7 +673,121 @@ pub mod tests {
         drop(with(&dir, &(1..=10).map(|n| email(n, Folder::Inbox)).chain([email(1, Folder::Sent)]).collect::<Vec<_>>()));
         let (_, saved) = dir.open(ME, 3);
         assert_eq!(saved.emails.iter().map(|e| (e.folder, e.uid)).collect::<Vec<_>>(), [10, 9, 8].map(|n| (Folder::Inbox, n)).into_iter().chain([(Folder::Sent, 1)]).collect::<Vec<_>>());
-        assert_eq!(dir.emails().len(), 4, "también se borraron del disco");
+        assert_eq!(dir.emails().len(), 4);
+    }
+
+    /// Los uid que encuentra, en orden, con un `*` si está en el remitente o el asunto.
+    fn search(c: &Cache, q: &str) -> Vec<String> {
+        c.searcher().unwrap().search(q).iter().map(|f| format!("{}{}", f.email.uid, if f.in_header { "*" } else { "" })).collect()
+    }
+
+    fn about(uid: u32, folder: Folder, subject: &str, text: &str) -> Email {
+        Email { subject: subject.into(), body: vec![Block::Text(text.into())], ..email(uid, folder) }
+    }
+
+    #[test]
+    fn it_searches_everything_stored() {
+        let dir = TempDir::new();
+        let mut c = with(&dir, &[about(9, Folder::Inbox, "Hola", "la factura de diciembre")]);
+        c.add_for_search(&[
+            about(1, Folder::Inbox, "Factura de luz", "adjunta"),
+            about(2, Folder::Archive, "Reunión", "Te paso la FACTURA\nde marzo"),
+            about(3, Folder::Trash, "Factura vieja", ""),
+        ])
+        .unwrap();
+        // Primero las del asunto; dentro de cada grupo, las más recientes.
+        assert_eq!(search(&c, "factura"), ["1*", "9", "2"]);
+        assert_eq!(search(&c, "fact mar"), ["2"], "todas las palabras, aunque estén a medias");
+        assert_eq!(search(&c, "reunion"), ["2*"], "sin tildes");
+        assert_eq!(search(&c, "lucia@x.com fernandez factura").len(), 3, "por dirección y nombre");
+        // Lo que se escribe nunca se toma como lenguaje de búsqueda.
+        for odd in ["", "  ", "\"", "* OR", "factura\"", "NEAR(", "-", "sender:", "a AND", "{x} : y", "(", "🎉"] {
+            search(&c, odd);
+        }
+        assert_eq!(search(&c, "factura\"").len(), 3);
+        // De los que no salen en las listas no se carga nada al abrir.
+        drop(c);
+        assert_eq!(dir.emails().iter().map(|e| e.uid).collect::<Vec<_>>(), [9]);
+        let (c, _) = dir.open(ME, 100);
+        assert_eq!(search(&c, "factura"), ["1*", "9", "2"], "y sigue ahí la próxima vez");
+        let s = c.searcher().unwrap();
+        assert!(matches!(&s.email(Folder::Archive, 2).unwrap().body[0], Block::Text(t) if t.contains("de marzo")));
+        assert!(s.email(Folder::Inbox, 77).is_none());
+    }
+
+    #[test]
+    fn the_search_follows_every_change() {
+        let dir = TempDir::new();
+        let mut c = with(&dir, &[about(1, Folder::Inbox, "uno", "alfa"), about(2, Folder::Inbox, "dos", "alfa"), about(3, Folder::Inbox, "tres", "alfa")]);
+        c.set_text(Folder::Inbox, 1, &[Block::Text("alfa omega".into())], "");
+        assert_eq!(search(&c, "omega"), ["1"]);
+        c.remove(Folder::Inbox, [2]);
+        assert_eq!(search(&c, "alfa"), ["3", "1"]);
+        c.move_to(Folder::Inbox, &[3], Folder::Archive, &[(3, 50)], false);
+        assert_eq!(search(&c, "alfa"), ["50", "1"]);
+        // Volver a guardarlo no lo duplica.
+        c.add(&[about(1, Folder::Inbox, "uno", "beta")]);
+        assert_eq!((search(&c, "alfa"), search(&c, "beta")), (vec!["50".to_string()], vec!["1".to_string()]));
+
+        // Lo que dice el servidor: el 1 ya no está, el 4 y el 5 faltan.
+        let state = |uid| MessageState { uid, unread: false, starred: true, tab: Tab::Primary };
+        c.add_for_search(&[about(4, Folder::Inbox, "cuatro", "gama")]).unwrap();
+        assert_eq!(c.reconcile(Folder::Inbox, &[state(4), state(5)]).unwrap(), [5]);
+        assert!(search(&c, "beta").is_empty());
+        let four = &c.searcher().unwrap().search("gama")[0].email;
+        assert!(!four.unread && four.starred && four.tab == Tab::Primary);
+    }
+
+    #[test]
+    fn leaving_the_list_does_not_leave_the_search() {
+        let dir = TempDir::new();
+        drop(with(&dir, &(1..=5).map(|n| about(n, if n == 1 { Folder::Trash } else { Folder::Inbox }, "Acta", "")).collect::<Vec<_>>()));
+        let (c, saved) = dir.open(ME, 2);
+        assert_eq!(saved.emails.iter().filter(|e| e.folder == Folder::Inbox).count(), 2);
+        assert_eq!(search(&c, "acta"), ["5*", "4*", "3*", "2*"]);
+    }
+
+    /// Mide con un buzón grande. `cargo test --release big_mailbox -- --ignored --nocapture`
+    #[test]
+    #[ignore = "tarda unos segundos: mide la búsqueda en 26.000 correos"]
+    fn big_mailbox_search_is_instant() {
+        use std::time::Instant;
+        let dir = TempDir::new();
+        let (mut c, _) = dir.open(ME, 100);
+        c.set_validity(Folder::Inbox, 1, false);
+        // Un vocabulario inventado con frecuencias parecidas a las de un idioma.
+        let word = |n: u64| {
+            let mut n = n + 7;
+            let mut w = String::new();
+            while n > 0 {
+                w.push_str(["ca", "de", "lo", "mi", "ra", "su", "te", "no", "pi", "ga"][(n % 10) as usize]);
+                n /= 10;
+            }
+            w
+        };
+        let mut seed = 1u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut text = |words: usize| (0..words).map(|_| word((40_000f64.powf(random())) as u64)).collect::<Vec<_>>().join(" ");
+        let started = Instant::now();
+        for chunk in 0..1040 {
+            let emails: Vec<Email> = (1..=25).map(|n| Email { subject: text(7), ..about(chunk * 25 + n, Folder::Inbox, "", &text(400)) }).collect();
+            c.add_for_search(&emails).unwrap();
+        }
+        println!("guardar 26.000: {:.1?}", started.elapsed());
+        let _ = c.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        println!("en disco: {}", crate::mime::human_size(fs::metadata(dir.0.join(FILE)).unwrap().len() as usize));
+        let s = c.searcher().unwrap();
+        let mut worst = Duration::ZERO;
+        for q in ["d", "de", "delo", "de lo", "de lo mi ra", "lucia", "raradede", "nadaqueexista", "x"] {
+            let started = Instant::now();
+            let n = s.search(q).len();
+            println!("{q:>14}: {n:>3} en {:.1?}", started.elapsed());
+            worst = worst.max(started.elapsed());
+        }
+        assert!(worst < Duration::from_millis(250), "{worst:?}");
     }
 
     #[test]

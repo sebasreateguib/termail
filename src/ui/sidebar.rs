@@ -110,13 +110,17 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         Phase::Done if app.changes.in_flight() > 0 => ("⟳ ", ACCENT, "Saving changes…"),
         Phase::Done => ("⟳ ", GREEN, "All synced"),
     };
+    let second = match app.search_progress() {
+        Some(percent) => format!("{percent}% ready for search"),
+        None => format!("{} emails loaded", text::thousands(app.emails.len() as u32)),
+    };
     let card = [
         Line::from(Span::styled("─".repeat(inner.width as usize), Style::new().fg(BORDER))),
         Line::from(vec![
             Span::styled(icon, Style::new().fg(color)),
             Span::styled(status, Style::new().fg(SUBTEXT)),
         ]),
-        Line::from(Span::styled(format!("{} emails loaded", text::thousands(app.emails.len() as u32)), Style::new().fg(MUTED))),
+        Line::from(Span::styled(second, Style::new().fg(MUTED))),
         Line::from(Span::styled(format!("{} in the inbox", text::thousands(app.total_mails)), Style::new().fg(MUTED))),
     ];
     let card_h = card.len() as u16;

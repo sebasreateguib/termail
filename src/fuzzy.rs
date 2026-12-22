@@ -1,8 +1,7 @@
 //! Búsqueda difusa al estilo fzf: "lcfr" encuentra "LuCía FeRnández".
 //!
-//! En el prototipo busca sobre los correos en memoria. En la versión real, la
-//! búsqueda de texto completo la hará SQLite FTS5 y esto servirá para ordenar
-//! y resaltar los resultados.
+//! Busca sobre los correos de las listas, que están en memoria. En el resto del correo
+//! busca SQLite ([`crate::cache::Searcher`]), y esto sirve para ordenar y resaltar.
 
 /// Quita tildes y pasa a minúsculas, para que "lucia" encuentre "Lucía".
 pub fn fold(c: char) -> char {

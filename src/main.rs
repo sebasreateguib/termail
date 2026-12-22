@@ -61,9 +61,12 @@ fn build_app(force_mock: bool) -> io::Result<App> {
                 // Lo que se vio la última vez sale ya; el servidor dirá qué cambió.
                 let (cache, saved) = cache::open_default(&creds.address, plan.keep()).unzip();
                 let saved = saved.unwrap_or_default();
+                let searcher = cache.as_ref().and_then(cache::Cache::searcher);
                 let worker = worker::spawn_with(plan, cache, cache::uids_of(&saved.emails), move || async move { imap_backend::ImapBackend::connect(&creds).await });
                 let mut app = App::connecting(account, worker);
                 app.restore(saved);
+                app.searchable = searcher.as_ref().and_then(cache::Searcher::coverage);
+                app.searcher = searcher;
                 return Ok(app);
             }
             Ok(None) => eprintln!("Not signed in: showing sample data (use `termail login`)."),

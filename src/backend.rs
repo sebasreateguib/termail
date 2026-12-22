@@ -99,6 +99,10 @@ pub trait MailBackend {
     /// Los correos de una carpeta con esos uid. Los que ya no existan no vienen.
     /// La pestaña no la traen: la dice `state`.
     async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> Result<Vec<Email>>;
+    /// Las carpetas en las que se busca, en el orden en que conviene descargarlas.
+    fn searchable(&self) -> Vec<Folder>;
+    /// Como `state`, pero de todos los mensajes de la carpeta.
+    async fn inventory(&self, folder: Folder) -> Result<FolderState>;
     /// Vigila la bandeja en segundo plano y avisa por `news` cada vez que algo cambia
     /// en ella. Puede avisar de más. Si la fuente no sabe avisar, no hace nada.
     fn watch(&self, news: UnboundedSender<()>);

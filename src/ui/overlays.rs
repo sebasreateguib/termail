@@ -125,7 +125,7 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
 
         for (row, hit) in s.results.iter().enumerate().skip(offset).take(per_page) {
             // Puede haberse borrado fuera de termail con la búsqueda abierta.
-            let Some(e) = app.emails.iter().find(|e| e.id == hit.email) else { continue };
+            let Some(e) = app.hit_email(hit) else { continue };
             let y = results.y + ((row - offset) * 3) as u16;
             let selected = row == s.selected;
             if selected {
@@ -156,10 +156,18 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
         }
     }
 
+    let scope = match app.searchable {
+        Some((stored, total)) if stored < total => {
+            let rest = if app.search_progress().is_some() { " · downloading the rest" } else { "" };
+            format!("searching {} of {} emails{rest}", text::thousands(stored), text::thousands(total))
+        }
+        Some((_, total)) => format!("searching all your mail ({} emails) · works offline", text::thousands(total)),
+        None => "local search · works offline".into(),
+    };
     let hint = text::spread(
         vec![
             Span::styled("⚡ ", Style::new().fg(YELLOW)),
-            Span::styled("local search · works offline", Style::new().fg(MUTED)),
+            Span::styled(scope, Style::new().fg(MUTED)),
         ],
         vec![Span::styled("try: “lcf”, “invoice”, “rust”", Style::new().fg(MUTED))],
         w,

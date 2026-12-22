@@ -133,7 +133,7 @@ enum Auth {
 - [x] **Actualización automática:** los correos nuevos y lo que haces en la web o el móvil aparecen solos.
 - [x] **Pestañas de Gmail:** Principal, Promociones, Social y Notificaciones, como en la web.
 - [x] **Adjuntos recibidos:** abrirlos y guardarlos.
-- [ ] **Fase 2, búsqueda:** caché en SQLite *(hecho: termail abre con lo que ya tenía)* y búsqueda instantánea en todo el correo *(falta: hoy busca en los correos cargados)*.
+- [x] **Fase 2, búsqueda:** caché en SQLite (termail abre con lo que ya tenía) y búsqueda instantánea en todo el correo.
 - [ ] **Fase 3, ordenar la bandeja:** filtro de remitentes nuevos, deshacer envío.
 - [ ] **Fase 4, visor:** imágenes, GIFs animados y visor de HTML.
 - [ ] **Fase 5:** posponer correos.
@@ -162,8 +162,17 @@ Los correos descargados se guardan en una base de datos SQLite (`src/cache.rs`),
 
 - **Dónde:** `~/Library/Caches/termail/` en macOS; en Linux, `~/.cache/termail/`.
 - **Privacidad:** están **sin cifrar**, aunque solo tu usuario puede leer el archivo. `termail logout` los borra.
-- **Cuánto:** los 100 más recientes de cada pestaña y carpeta. Los adjuntos no se guardan.
+- **Cuánto:** el texto de todo tu correo, para buscar en él, salvo el spam y la papelera. Con unos 26.000 correos son unos 200 MB. Los adjuntos no se guardan.
 - Es una copia: si se borra o se estropea, se descarga otra vez.
+
+### Buscar
+
+`/` busca en todo tu correo, también en lo archivado, sin conexión y sin esperar.
+
+- **La primera vez** hay que descargarlo: termail lo hace en segundo plano, de lo más reciente a lo más antiguo, sin estorbar a lo que hagas. Abajo a la izquierda dice cuánto lleva. Si lo cierras, sigue donde se quedó.
+- **Qué encuentra:** los correos con todas las palabras, aunque estén a medias («fact dic» encuentra «Factura de diciembre») y sin importar las tildes. En los correos de las listas vale además escribir solo algunas letras del remitente o del asunto («lcf» encuentra «Lucía Fernández»).
+- **En qué orden:** primero lo que coincide en el remitente o el asunto, y luego lo que coincide en el texto; dentro de cada grupo, lo más parecido y lo más reciente.
+- Al abrir un correo antiguo, se añade a su lista hasta que cierres termail.
 
 ### Pestañas de la bandeja
 

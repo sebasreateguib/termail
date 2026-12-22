@@ -37,6 +37,9 @@ pub enum Request {
     Attachment { id: u64, folder: Folder, uid: u32, part: Vec<u32> },
     /// Un cambio que pidió el usuario. La respuesta llega como [`Event::Changed`] con el mismo `id`.
     Change { id: u64, change: Change },
+    /// El usuario abrió este correo desde la búsqueda: hay que seguir sus cambios como los
+    /// de los que salen en las listas.
+    Track { folder: Folder, uid: u32 },
     /// Mirar ya qué cambió en el servidor. Responde con [`Event::Synced`] o [`Event::SyncFailed`].
     Refresh,
 }
@@ -45,7 +48,7 @@ impl Request {
     /// ¿Se refiere a algún mensaje de esta carpeta por su uid?
     fn uses(&self, f: Folder) -> bool {
         match self {
-            Request::FullText { folder, .. } | Request::Attachment { folder, .. } => *folder == f,
+            Request::FullText { folder, .. } | Request::Attachment { folder, .. } | Request::Track { folder, .. } => *folder == f,
             Request::Change { change, .. } => match change {
                 Change::Mark { folder, .. } | Change::Move { from: folder, .. } => *folder == f,
                 Change::Send(m) | Change::SaveDraft(m) => {
@@ -63,7 +66,7 @@ impl Request {
             Request::FullText { folder, uid } => Some(Event::FullText { folder, uid, result: Err(why.into()) }),
             Request::Attachment { id, .. } => Some(Event::Attachment { id, result: Err(why.into()) }),
             Request::Change { id, .. } => Some(Event::Changed { id, result: Err(why.into()) }),
-            Request::Refresh => None,
+            Request::Refresh | Request::Track { .. } => None,
         }
     }
 }
@@ -95,6 +98,8 @@ pub enum Event {
     /// Cómo están ahora los correos de una carpeta en el servidor, y cuáles de los que ya
     /// se mandaron no están. Los que falten llegan después, en [`Event::Emails`].
     Folder { folder: Folder, messages: Vec<MessageState>, gone: HashSet<u32> },
+    /// Cuántos correos se pueden buscar ya en el equipo, y cuántos hay.
+    Searchable { stored: u32, total: u32 },
     /// Se revisaron todas las carpetas.
     Synced,
     /// No se pudo revisar. Se volverá a intentar solo.
@@ -119,20 +124,31 @@ pub struct Plan {
     pub other_limit: u32,
     /// Cada cuánto se revisa qué cambió en el servidor, si nadie avisa antes.
     pub refresh: Duration,
+    /// La descarga del resto del correo, para buscar en él: cuántos por tanda y cuánto se
+    /// descansa entre tandas.
+    pub search_chunk: u32,
+    pub search_pause: Duration,
+    /// Cuánto se espera para volver a intentarlo tras el primer fallo.
+    pub retry: Duration,
 }
 
 impl Default for Plan {
     fn default() -> Self {
-        Self { inbox_limit: 200, inbox_chunk: 50, other_limit: 30, refresh: Duration::from_secs(60) }
+        Self { inbox_limit: 200, inbox_chunk: 50, other_limit: 30, refresh: Duration::from_secs(60), search_chunk: 25, search_pause: Duration::from_millis(200), retry: Duration::from_secs(15) }
     }
 }
 
 /// Lo que se espera tras un aviso del servidor antes de revisar: suelen venir varios juntos.
 const NEWS_DELAY: Duration = Duration::from_millis(500);
+/// Cada cuánto se compara todo lo guardado para buscar con lo que hay en el servidor.
+const INVENTORY_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Una tanda que falla estas veces seguidas se deja para la próxima comparación.
+const CHUNK_ATTEMPTS: u32 = 3;
 
 /// Cuánto esperar para revisar otra vez después de `failures` fallos seguidos.
-fn retry_delay(failures: u32) -> Duration {
-    Duration::from_secs(15 * 2u64.pow(failures.saturating_sub(1).min(5))).min(Duration::from_secs(5 * 60))
+/// `first` es la espera tras el primero; se dobla cada vez, hasta veinte veces esa.
+fn retry_delay(first: Duration, failures: u32) -> Duration {
+    first * 2u32.pow(failures.saturating_sub(1).min(5)).min(20)
 }
 
 impl Plan {
@@ -204,13 +220,15 @@ where
         .name("termail-worker".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime de tokio");
+            let validity = cache.as_ref().map(Cache::validities).unwrap_or_default();
             let mut ch = Channel {
                 events: event_tx,
                 requests: request_rx,
                 queue: VecDeque::new(),
                 closed: false,
-                validity: cache.as_ref().map(Cache::validities).unwrap_or_default(),
-                unchecked: known.keys().copied().collect(),
+                unchecked: known.keys().copied().chain(validity.keys().copied()).collect(),
+                validity,
+                listed: HashSet::new(),
                 known,
                 cache,
                 inbox_total: 0,
@@ -238,6 +256,8 @@ struct Channel {
     /// Carpetas cuyos uid vienen de la caché y aún no se sabe si siguen valiendo. Hasta
     /// saberlo no se atiende nada de ellas: podría tocarse otro correo.
     unchecked: HashSet<Folder>,
+    /// Las carpetas que salen en las listas.
+    listed: HashSet<Folder>,
     /// Los uid de cada carpeta que ya tiene la interfaz: no hay que descargarlos otra vez.
     known: HashMap<Folder, HashSet<u32>>,
     /// Cuántos correos tenía la bandeja la última vez que se mandaron las cifras.
@@ -267,6 +287,24 @@ impl Channel {
         }
         // Si la interfaz se fue, antes de irse se hace lo que dejó pedido.
         !(self.closed && self.queue.is_empty())
+    }
+
+    /// Compara la numeración de una carpeta con la que se conocía. Si cambió, olvida todo
+    /// lo que hubiera de ella y devuelve `true`.
+    fn renumbered(&mut self, folder: Folder, validity: u32) -> bool {
+        let before = self.validity.insert(folder, validity);
+        // Si es la primera vez que se ve la carpeta, no hay nada que olvidar.
+        let renumbered = before.is_some_and(|b| b != validity);
+        if before != Some(validity)
+            && let Some(cache) = &mut self.cache
+        {
+            cache.set_validity(folder, validity, renumbered);
+        }
+        if renumbered {
+            self.forget(folder);
+        }
+        self.unchecked.remove(&folder);
+        renumbered
     }
 
     /// Los uid que se tenían de una carpeta ya no valen (o la carpeta ya no existe): la
@@ -320,7 +358,7 @@ impl Channel {
                                 // De una carpeta que no se revisa no se guarda nada: nadie
                                 // se enteraría si cambia.
                                 let kept = if self.validity.contains_key(&to) { pairs.as_slice() } else { &[] };
-                                cache.move_to(from, &uids, to, kept);
+                                cache.move_to(from, &uids, to, kept, self.listed.contains(&to));
                             }
                         }
                         moved
@@ -330,6 +368,9 @@ impl Channel {
                     Change::DeleteDraft { uid } => backend.delete_draft(uid).await.map(|()| vec![]),
                 };
                 self.send(Event::Changed { id, result: result.map_err(|e| e.to_string()) });
+            }
+            Request::Track { folder, uid } => {
+                self.known.entry(folder).or_default().insert(uid);
             }
             Request::Refresh => self.refresh = true,
         }
@@ -372,6 +413,7 @@ async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel
     backend.watch(news_tx);
     let mut next = tokio::time::Instant::now() + plan.refresh;
     let mut failures = 0;
+    let mut filler = Filler::default();
     loop {
         tokio::select! {
             biased;
@@ -381,6 +423,13 @@ async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel
             },
             Some(()) = news.recv() => next = next.min(tokio::time::Instant::now() + NEWS_DELAY),
             () = tokio::time::sleep_until(next) => ch.refresh = true,
+            // Lo último: solo cuando no hay nada más que hacer.
+            () = tokio::time::sleep_until(filler.next), if ch.cache.is_some() => {
+                filler.step(plan, backend, ch).await;
+                if !ch.serve_pending(backend).await {
+                    return;
+                }
+            }
         }
         if !ch.refresh {
             continue;
@@ -397,7 +446,7 @@ async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel
             Err(e) => {
                 failures += 1;
                 ch.send(Event::SyncFailed(e.to_string()));
-                retry_delay(failures)
+                retry_delay(plan.retry, failures)
             }
         };
         ch.refresh = false;
@@ -410,7 +459,9 @@ async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel
 /// `Ok(false)` si la interfaz se fue antes de terminar.
 async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first: bool) -> Result<bool, BackendError> {
     let folders = backend.folders().await?;
-    let vanished: Vec<Folder> = ch.unchecked.iter().filter(|f| !folders.contains(f)).copied().collect();
+    ch.listed = folders.iter().copied().collect();
+    let searchable = backend.searchable();
+    let vanished: Vec<Folder> = ch.unchecked.iter().filter(|f| !folders.contains(f) && !searchable.contains(f)).copied().collect();
     for folder in vanished {
         ch.forget(folder);
         ch.unchecked.remove(&folder);
@@ -425,20 +476,10 @@ async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first:
         }
         let (limit, chunk) = plan.for_folder(folder);
         let mut state = backend.state(folder, limit, &known).await?;
-        let before = ch.validity.insert(folder, state.validity);
-        if before != Some(state.validity) {
-            // Si es la primera vez que se ve la carpeta, no hay nada que olvidar.
-            let renumbered = before.is_some();
-            if let Some(cache) = &mut ch.cache {
-                cache.set_validity(folder, state.validity, renumbered);
-            }
-            if renumbered {
-                ch.forget(folder);
-                known.clear();
-                state = backend.state(folder, limit, &[]).await?;
-            }
+        if ch.renumbered(folder, state.validity) {
+            known.clear();
+            state = backend.state(folder, limit, &[]).await?;
         }
-        ch.unchecked.remove(&folder);
         let there: HashSet<u32> = state.messages.iter().map(|m| m.uid).collect();
         let gone: HashSet<u32> = known.iter().copied().filter(|u| !there.contains(u)).collect();
 
@@ -461,10 +502,16 @@ async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first:
             let (now, later) = rest.split_at(rest.len().min(chunk.max(1) as usize));
             rest = later;
             let uids: Vec<u32> = now.iter().map(|m| m.uid).collect();
-            let mut emails = if uids.is_empty() { vec![] } else { backend.emails_by_uid(folder, &uids).await? };
-            set_tabs(&mut emails, now);
-            if let Some(cache) = &mut ch.cache {
-                cache.add(&emails);
+            let mut emails = ch.cache.as_mut().map(|c| c.list(folder, &uids)).unwrap_or_default();
+            let stored: HashSet<u32> = emails.iter().map(|e| e.uid).collect();
+            let absent: Vec<u32> = uids.iter().copied().filter(|u| !stored.contains(u)).collect();
+            if !absent.is_empty() {
+                let mut new = backend.emails_by_uid(folder, &absent).await?;
+                set_tabs(&mut new, now);
+                if let Some(cache) = &mut ch.cache {
+                    cache.add(&new);
+                }
+                emails.extend(new);
             }
             ch.known.entry(folder).or_default().extend(uids);
             // La primera vez se manda aunque venga vacío: la interfaz espera ese aviso.
@@ -488,7 +535,124 @@ async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first:
             }
         }
     }
-    Ok(true)
+    // Las que solo salen al buscar (los archivados): basta con saber si sus uid valen.
+    for folder in std::mem::take(&mut ch.unchecked) {
+        let validity = backend.state(folder, 0, &[]).await?.validity;
+        ch.renumbered(folder, validity);
+    }
+    Ok(ch.serve_pending(backend).await)
+}
+
+/// Descarga poco a poco el resto del correo, para poder buscar en él sin conexión.
+///
+/// Cada tanto hace inventario de cada carpeta (qué hay, sin descargarlo), quita lo que ya
+/// no está y apunta lo que falta; después lo va descargando en tandas, de lo más reciente
+/// a lo más antiguo. Lo guardado queda en el disco: si termail se cierra, la próxima vez
+/// el inventario dice por dónde seguir.
+struct Filler {
+    /// Cuándo toca el siguiente paso.
+    next: tokio::time::Instant,
+    /// Carpetas sin inventario todavía, en esta vuelta.
+    folders: VecDeque<Folder>,
+    /// Lo que falta por descargar.
+    missing: VecDeque<(Folder, Vec<MessageState>)>,
+    total: u32,
+    left: u32,
+    failures: u32,
+    running: bool,
+}
+
+impl Default for Filler {
+    fn default() -> Self {
+        Self { next: tokio::time::Instant::now(), folders: VecDeque::new(), missing: VecDeque::new(), total: 0, left: 0, failures: 0, running: false }
+    }
+}
+
+impl Filler {
+    /// Da un paso corto. Si falla, espera y lo vuelve a intentar.
+    async fn step<B: MailBackend>(&mut self, plan: &Plan, backend: &B, ch: &mut Channel) {
+        if !std::mem::replace(&mut self.running, true) {
+            self.folders = backend.searchable().into();
+            (self.total, self.left) = (0, 0);
+        }
+        let wait = match self.advance(plan, backend, ch).await {
+            Ok(true) => {
+                self.failures = 0;
+                plan.search_pause
+            }
+            Ok(false) => {
+                self.running = false;
+                INVENTORY_EVERY
+            }
+            Err(_) => {
+                self.failures += 1;
+                // Puede que el problema sea un correo de esta tanda: que no pare al resto.
+                if self.folders.is_empty() && self.failures.is_multiple_of(CHUNK_ATTEMPTS) {
+                    // Siguen contando como pendientes: no se pueden buscar.
+                    let _ = self.take_chunk(plan);
+                }
+                retry_delay(plan.retry, self.failures)
+            }
+        };
+        self.next = tokio::time::Instant::now() + wait;
+    }
+
+    /// `Ok(false)` si ya no queda nada por hacer.
+    async fn advance<B: MailBackend>(&mut self, plan: &Plan, backend: &B, ch: &mut Channel) -> Result<bool, BackendError> {
+        let failed = |e: rusqlite::Error| BackendError(e.to_string());
+        if let Some(&folder) = self.folders.front() {
+            let all = backend.inventory(folder).await?;
+            ch.renumbered(folder, all.validity);
+            let Some(cache) = &mut ch.cache else { return Ok(false) };
+            let missing: HashSet<u32> = cache.reconcile(folder, &all.messages).map_err(failed)?.into_iter().collect();
+            let mut list: Vec<MessageState> = all.messages.into_iter().filter(|m| missing.contains(&m.uid)).collect();
+            list.sort_by_key(|m| m.uid); // se saca del final: lo más reciente primero
+            self.total += all.total;
+            self.left += list.len() as u32;
+            self.missing.push_back((folder, list));
+            self.folders.pop_front();
+            if self.folders.is_empty() {
+                cache.set_search_total(self.total);
+                self.report(ch);
+            }
+            return Ok(true);
+        }
+
+        let Some((folder, chunk)) = self.peek_chunk(plan) else {
+            self.report(ch);
+            return Ok(false);
+        };
+        let uids: Vec<u32> = chunk.iter().map(|m| m.uid).collect();
+        let mut emails = backend.emails_by_uid(folder, &uids).await?;
+        set_tabs(&mut emails, &chunk);
+        if let Some(cache) = &mut ch.cache {
+            cache.add_for_search(&emails).map_err(failed)?;
+        }
+        self.left = self.left.saturating_sub(self.take_chunk(plan));
+        self.report(ch);
+        Ok(true)
+    }
+
+    fn peek_chunk(&mut self, plan: &Plan) -> Option<(Folder, Vec<MessageState>)> {
+        while self.missing.front().is_some_and(|(_, list)| list.is_empty()) {
+            self.missing.pop_front();
+        }
+        let (folder, list) = self.missing.front()?;
+        Some((*folder, list[list.len().saturating_sub(plan.search_chunk.max(1) as usize)..].to_vec()))
+    }
+
+    /// Quita de lo pendiente la tanda que dio `peek_chunk` y dice cuántos eran.
+    fn take_chunk(&mut self, plan: &Plan) -> u32 {
+        let Some((_, list)) = self.missing.front_mut() else { return 0 };
+        let keep = list.len().saturating_sub(plan.search_chunk.max(1) as usize);
+        let taken = (list.len() - keep) as u32;
+        list.truncate(keep);
+        taken
+    }
+
+    fn report(&self, ch: &Channel) {
+        ch.send(Event::Searchable { stored: self.total.saturating_sub(self.left), total: self.total });
+    }
 }
 
 #[cfg(test)]
@@ -591,7 +755,7 @@ mod tests {
 
     #[test]
     fn retries_wait_longer_each_time_up_to_five_minutes() {
-        assert_eq!([1, 2, 3, 5, 40].map(|n| retry_delay(n).as_secs()), [15, 30, 60, 240, 300]);
+        assert_eq!([1, 2, 3, 5, 40].map(|n| retry_delay(Plan::default().retry, n).as_secs()), [15, 30, 60, 240, 300]);
     }
 
     #[test]
