@@ -123,7 +123,8 @@ fn search(frame: &mut Frame, area: Rect, app: &App, s: &SearchState) {
         let buf = frame.buffer_mut();
 
         for (row, hit) in s.results.iter().enumerate().skip(offset).take(per_page) {
-            let e = &app.emails[hit.email];
+            // Puede haberse borrado fuera de termail con la búsqueda abierta.
+            let Some(e) = app.emails.iter().find(|e| e.id == hit.email) else { continue };
             let y = results.y + ((row - offset) * 3) as u16;
             let selected = row == s.selected;
             if selected {
@@ -187,7 +188,7 @@ fn newsletters(frame: &mut Frame, area: Rect, app: &App, s: &NewslettersState) {
             Span::styled(format!("{} remitentes", app.newsletters.len()), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
             Span::styled(" te enviaron ", Style::new().fg(SUBTEXT)),
             Span::styled(format!("{} correos", text::thousands(total)), Style::new().fg(PEACH).add_modifier(Modifier::BOLD)),
-            Span::styled(" este año", Style::new().fg(SUBTEXT)),
+            Span::styled(if app.newsletters_fixed { " este año" } else { ", contando los cargados" }, Style::new().fg(SUBTEXT)),
         ],
         right,
         w,
@@ -474,6 +475,7 @@ fn help(frame: &mut Frame, area: Rect) {
             ("U", "newsletters"),
             ("a / b", "aceptar / bloquear remitente"),
             ("z", "deshacer envío"),
+            ("R", "actualizar ahora"),
         ],
     ));
 

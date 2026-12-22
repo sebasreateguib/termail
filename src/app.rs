@@ -36,7 +36,8 @@ pub enum SidebarItem {
 }
 
 pub struct SearchHit {
-    pub email: usize,
+    /// Su `id`: la posición en la lista puede cambiar con la búsqueda abierta.
+    pub email: u64,
     pub score: i32,
     pub from_hits: Vec<usize>,
     pub subject_hits: Vec<usize>,
@@ -311,6 +312,7 @@ impl App {
                 self.overlay = Overlay::Newsletters(NewslettersState { selected: 0 })
             }
             KeyCode::Char('z') => self.undo_send(),
+            KeyCode::Char('R') => self.refresh(),
 
             KeyCode::Tab => self.focus_next(),
             KeyCode::BackTab => self.focus_prev(),
@@ -479,12 +481,13 @@ impl App {
         let q = state.query.trim();
         let mut results = Vec::new();
 
-        for (i, e) in self.emails.iter().enumerate() {
+        // Vienen de más reciente a más antiguo, y ordenar por puntos conserva ese orden.
+        for e in &self.emails {
             if e.folder == Folder::Trash {
                 continue;
             }
             if q.is_empty() {
-                results.push(SearchHit { email: i, score: 0, from_hits: vec![], subject_hits: vec![], in_body: false });
+                results.push(SearchHit { email: e.id, score: 0, from_hits: vec![], subject_hits: vec![], in_body: false });
                 continue;
             }
             let from = fuzzy::fuzzy_match(q, &e.from);
@@ -492,18 +495,18 @@ impl App {
             if from.is_some() || subject.is_some() {
                 let score = from.as_ref().map_or(i32::MIN, |m| m.0).max(subject.as_ref().map_or(i32::MIN, |m| m.0));
                 results.push(SearchHit {
-                    email: i,
+                    email: e.id,
                     score,
                     from_hits: from.map(|m| m.1).unwrap_or_default(),
                     subject_hits: subject.map(|m| m.1).unwrap_or_default(),
                     in_body: false,
                 });
             } else if fuzzy::contains(&plain_text(e), q) {
-                results.push(SearchHit { email: i, score: -1000, from_hits: vec![], subject_hits: vec![], in_body: true });
+                results.push(SearchHit { email: e.id, score: -1000, from_hits: vec![], subject_hits: vec![], in_body: true });
             }
         }
 
-        results.sort_by(|a, b| b.score.cmp(&a.score).then(a.email.cmp(&b.email)));
+        results.sort_by_key(|h| std::cmp::Reverse(h.score));
         state.results = results;
         state.selected = 0;
     }
@@ -546,7 +549,11 @@ impl App {
     }
 
     /// Abre un correo concreto: selecciona su carpeta y lo muestra.
-    fn jump_to(&mut self, email: usize) {
+    fn jump_to(&mut self, id: u64) {
+        let Some(email) = self.emails.iter().position(|e| e.id == id) else {
+            self.toast("Ese correo ya no está", ToastKind::Info);
+            return;
+        };
         let folder = self.emails[email].folder;
         self.sidebar_idx = self
             .sidebar
@@ -563,6 +570,8 @@ impl App {
         let len = self.newsletters.len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('U') => return,
+            // Sin newsletters no hay nada que señalar.
+            _ if len == 0 => {}
             KeyCode::Char('j') | KeyCode::Down => state.selected = (state.selected + 1).min(len - 1),
             KeyCode::Char('k') | KeyCode::Up => state.selected = state.selected.saturating_sub(1),
             KeyCode::Char(' ') => {

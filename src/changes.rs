@@ -14,6 +14,7 @@ use crate::app::{App, ComposeState, ToastKind};
 use crate::compose::draft_email;
 use crate::backend::{Mark, Outgoing};
 use crate::model::{Email, Folder};
+use crate::smtp::new_message_id;
 use crate::worker::{Change, Request};
 
 const BUSY: &str = "Un momento: este correo todavía se está moviendo";
@@ -36,6 +37,11 @@ pub struct Changes {
 impl Changes {
     pub fn is_moving(&self, id: u64) -> bool {
         self.moving.contains(&id)
+    }
+
+    /// ¿Hay una marca de este correo camino del servidor?
+    pub fn is_marking(&self, id: u64) -> bool {
+        self.pending.values().any(|u| matches!(u, Undo::Mark { ids, .. } if ids.contains(&id)))
     }
 
     pub fn is_gone(&self, folder: Folder, uid: u32) -> bool {
@@ -183,10 +189,21 @@ impl App {
         count
     }
 
+    /// Le pone un `Message-ID` nuevo a la copia local `id` y lo devuelve. El correo sale
+    /// con el mismo: así se reconoce al verlo en el servidor y no aparece dos veces.
+    fn name_copy(&mut self, id: u64) -> String {
+        let message_id = new_message_id(&self.account.address);
+        if let Some(i) = self.index_of(id) {
+            self.emails[i].message_id = Some(message_id.clone());
+        }
+        message_id
+    }
+
     /// Envía un correo cuya copia local (`id`) ya está en Enviados. Si era un
     /// borrador (`draft_copy`, ya fuera de la lista), el servidor lo borra al enviar.
     pub(crate) fn send_draft(&mut self, id: u64, draft: ComposeState, draft_copy: Option<Email>) {
         let mut message: Outgoing = draft.outgoing();
+        message.message_id = Some(self.name_copy(id));
         message.replaces_draft = draft_copy.as_ref().map(|e| e.uid).filter(|&u| u != 0);
         if let Some(uid) = message.replaces_draft {
             self.changes.gone.insert((Folder::Drafts, uid));
@@ -214,6 +231,7 @@ impl App {
             return;
         }
         let mut message = draft.outgoing();
+        message.message_id = Some(self.name_copy(id));
         message.replaces_draft = previous.as_ref().map(|e| e.uid).filter(|&u| u != 0);
         if let Some(uid) = message.replaces_draft {
             self.changes.gone.insert((Folder::Drafts, uid));
@@ -402,7 +420,7 @@ mod tests {
             newsletters: vec![],
             overview: Overview { now: jiff::ZonedDateTime::now(), activity: [0; 14], total_mails: 0, newsletters: None },
         });
-        app.worker = Some(worker::spawn(Plan { inbox_limit: 0, inbox_chunk: 1, other_limit: 0 }, || async { Ok(MockBackend) }));
+        app.worker = Some(worker::spawn(Plan { inbox_limit: 0, inbox_chunk: 1, other_limit: 0, ..Plan::default() }, || async { Ok(MockBackend) }));
         app.sync.phase = Phase::Loading;
         app.splash = None;
         tick_until(&mut app, |a| a.sync.phase == Phase::Done);

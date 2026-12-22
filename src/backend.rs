@@ -8,6 +8,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use jiff::ZonedDateTime;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::model::{Account, Block, Email, Folder, Newsletter};
 
@@ -46,6 +47,9 @@ pub struct Outgoing {
     /// El uid en Borradores del borrador que este correo sustituye. Se borra del
     /// servidor cuando el correo se envía o se guarda de nuevo.
     pub replaces_draft: Option<u32>,
+    /// El `Message-ID` (sin `<>`) con el que sale. La copia local en Enviados lleva el
+    /// mismo: así se reconoce cuando llega la del servidor. Si falta, se pone uno.
+    pub message_id: Option<String>,
 }
 
 /// Un adjunto de un correo que se va a enviar.
@@ -88,6 +92,14 @@ pub trait MailBackend {
     async fn emails(&self, folder: Folder, skip: u32, take: u32) -> Result<Page>;
     /// El texto entero de un mensaje (`emails` puede traer solo el principio).
     async fn full_text(&self, folder: Folder, uid: u32) -> Result<Text>;
+    /// Qué mensajes hay ahora en una carpeta y con qué marcas, sin descargarlos: los
+    /// `limit` más recientes y, si `oldest` es más antiguo, todos desde ese uid.
+    async fn state(&self, folder: Folder, limit: u32, oldest: Option<u32>) -> Result<FolderState>;
+    /// Los correos de una carpeta con esos uid. Los que ya no existan no vienen.
+    async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> Result<Vec<Email>>;
+    /// Vigila la bandeja en segundo plano y avisa por `news` cada vez que algo cambia
+    /// en ella. Puede avisar de más. Si la fuente no sabe avisar, no hace nada.
+    fn watch(&self, news: UnboundedSender<()>);
     /// Pone (`on`) o quita una marca a unos mensajes de una carpeta.
     async fn set_mark(&self, folder: Folder, uids: &[u32], mark: Mark, on: bool) -> Result<()>;
     /// Mueve unos mensajes a otra carpeta. Devuelve los pares (uid viejo, uid nuevo)
@@ -107,6 +119,25 @@ pub trait MailBackend {
 #[derive(Debug)]
 pub struct Page {
     pub emails: Vec<Email>,
+    /// Cuántos correos hay en total en la carpeta.
+    pub total: u32,
+}
+
+/// Las marcas de un mensaje en el servidor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MessageState {
+    pub uid: u32,
+    pub unread: bool,
+    pub starred: bool,
+}
+
+/// Una foto de una carpeta del servidor.
+#[derive(Clone, Debug)]
+pub struct FolderState {
+    pub messages: Vec<MessageState>,
+    /// `messages` tiene todos los que hay con este uid o uno mayor: si falta alguno, es
+    /// que ya no está en la carpeta. De los anteriores no se sabe nada.
+    pub floor: u32,
     /// Cuántos correos hay en total en la carpeta.
     pub total: u32,
 }

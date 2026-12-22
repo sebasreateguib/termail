@@ -81,7 +81,7 @@ pub fn build(from: &str, m: &Outgoing, files: Vec<Payload>, message_id: Option<&
     if let Some(id) = &m.in_reply_to {
         builder = builder.in_reply_to(format!("<{id}>")).references(format!("<{id}>"));
     }
-    if let Some(id) = message_id {
+    if let Some(id) = message_id.or(m.message_id.as_deref()) {
         builder = builder.message_id(Some(format!("<{id}>")));
     }
     if files.is_empty() {

@@ -4,18 +4,24 @@
 //! con `BODY.PEEK`, así que cargar no marca nada como leído. Solo cambian algo en el
 //! servidor las acciones del usuario (`set_mark`, `move_to`, los borradores), que
 //! abren la carpeta con `SELECT`. Enviar va por SMTP ([`crate::smtp`]).
+//!
+//! Hay dos conexiones: la de trabajo, y otra que solo espera con `IDLE` a que Gmail
+//! avise de que algo cambió en la bandeja (`idle_loop`).
 
 use async_imap::imap_proto::rfc4315::UidSetMember;
 use async_imap::imap_proto::{BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding, Response, ResponseCode, SectionPath, Status};
-use async_imap::types::{Flag, NameAttribute};
+use async_imap::extensions::idle::IdleResponse;
+use async_imap::types::{Fetch, Flag, NameAttribute};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use futures::TryStreamExt;
 use jiff::{Timestamp, ToSpan, ZonedDateTime};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, MutexGuard};
+use tokio::time::timeout;
 
-use crate::backend::{BackendError, Mark, MailBackend, Outgoing, Overview, Page, Result, Source, Text};
+use crate::backend::{BackendError, FolderState, Mark, MailBackend, MessageState, Outgoing, Overview, Page, Result, Source, Text};
 use crate::credentials::Credentials;
 use crate::imap::{self, ImapSession};
 use crate::mime;
@@ -30,8 +36,21 @@ const TEXT_CAP: u32 = 64 * 1024;
 /// Tope del texto cuando se pide entero, para no bajar decenas de MB por un newsletter enorme.
 const FULL_TEXT_CAP: u32 = 4 * 1024 * 1024;
 /// Si la sesión lleva este tiempo sin usarse, se comprueba (con `NOOP`) antes de
-/// usarla: Gmail cierra las conexiones que pasan un rato sin hacer nada.
-const IDLE_CHECK: Duration = Duration::from_secs(4 * 60);
+/// usarla: pudo cortarse la red, o cerrarla Gmail.
+const IDLE_CHECK: Duration = Duration::from_secs(30);
+const NOOP_TIMEOUT: Duration = Duration::from_secs(10);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Lo que puede tardar cada consulta de la revisión periódica. Sin tope, una conexión
+/// que murió sin avisar (al suspender el equipo) la dejaría colgada.
+const STATE_TIMEOUT: Duration = Duration::from_secs(30);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Cada cuánto se renueva `IDLE` si Gmail no dice nada. El estándar pide menos de 29
+/// min; con menos se nota antes que la conexión murió.
+const IDLE_RENEW: Duration = Duration::from_secs(5 * 60);
+/// Espera antes de volver a conectar la vigilancia de la bandeja. Se dobla con cada
+/// fallo seguido, hasta el máximo.
+const IDLE_RETRY: Duration = Duration::from_secs(5);
+const IDLE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 
 fn be(e: impl std::fmt::Display) -> BackendError {
     BackendError(e.to_string())
@@ -163,6 +182,9 @@ fn search_date(d: jiff::civil::Date) -> String {
 struct Conn {
     session: ImapSession,
     used: Instant,
+    /// Se quedó a medias (un error, un tiempo agotado): puede tener respuestas viejas
+    /// por leer, así que hay que iniciar otra en vez de seguir con ella.
+    broken: bool,
 }
 
 pub struct ImapBackend {
@@ -185,7 +207,7 @@ impl ImapBackend {
             provider,
             address: creds.address.clone(),
             password: creds.password.clone(),
-            conn: Mutex::new(Conn { session, used: Instant::now() }),
+            conn: Mutex::new(Conn { session, used: Instant::now(), broken: false }),
             remotes,
             all_mail,
         })
@@ -203,11 +225,26 @@ impl ImapBackend {
     /// cerró, se vuelve a iniciar sesión.
     async fn session(&self) -> Result<MutexGuard<'_, Conn>> {
         let mut conn = self.conn.lock().await;
-        if conn.used.elapsed() >= IDLE_CHECK && conn.session.noop().await.is_err() {
-            conn.session = imap::login(self.provider, &self.address, &self.password).await.map_err(be)?;
+        if !conn.broken && conn.used.elapsed() >= IDLE_CHECK {
+            conn.broken = !matches!(timeout(NOOP_TIMEOUT, conn.session.noop()).await, Ok(Ok(())));
+        }
+        if conn.broken {
+            conn.session = login(self.provider, &self.address, &self.password).await?;
+            conn.broken = false;
         }
         conn.used = Instant::now();
         Ok(conn)
+    }
+
+    /// Hace una consulta con un tiempo máximo. Si falla o se agota el tiempo, la próxima
+    /// vez se inicia sesión de nuevo.
+    async fn query<T>(&self, limit: Duration, f: impl AsyncFnOnce(&mut ImapSession) -> Result<T>) -> Result<T> {
+        let mut conn = self.session().await?;
+        conn.broken = true;
+        let out = timeout(limit, f(&mut conn.session)).await.map_err(|_| BackendError("el servidor no responde".into()))??;
+        conn.broken = false;
+        conn.used = Instant::now();
+        Ok(out)
     }
 
     /// Cuántos mensajes hay en una carpeta del servidor.
@@ -256,6 +293,53 @@ impl ImapBackend {
             _ => self.remote_of(folder),
         };
         found.ok_or_else(|| BackendError(format!("{} no existe en esta cuenta", folder.name())))
+    }
+}
+
+async fn login(provider: &Provider, address: &str, password: &str) -> Result<ImapSession> {
+    timeout(LOGIN_TIMEOUT, imap::login(provider, address, password))
+        .await
+        .map_err(|_| BackendError("el servidor no responde".into()))?
+        .map_err(be)
+}
+
+/// Vigila la bandeja mientras alguien escuche en `news`. Si la conexión se cae, la abre
+/// otra vez; mientras tanto, la revisión periódica sigue encontrando los cambios.
+async fn idle_loop(provider: &'static Provider, address: String, password: String, news: UnboundedSender<()>) {
+    let mut wait = IDLE_RETRY;
+    while !news.is_closed() {
+        let started = Instant::now();
+        // Solo vuelve si algo falló.
+        let _ = idle(provider, &address, &password, &news).await;
+        if started.elapsed() > IDLE_RENEW {
+            wait = IDLE_RETRY;
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(IDLE_RETRY_MAX);
+    }
+}
+
+async fn idle(provider: &Provider, address: &str, password: &str, news: &UnboundedSender<()>) -> Result<()> {
+    let mut session = login(provider, address, password).await?;
+    timeout(STATE_TIMEOUT, session.examine("INBOX")).await.map_err(be)?.map_err(be)?;
+    // Lo que cambió antes de empezar a vigilar no lo va a decir nadie.
+    let _ = news.send(());
+    loop {
+        // Lo que Gmail haya dicho entre un `IDLE` y el siguiente también cuenta.
+        while session.unsolicited_responses.try_recv().is_ok() {
+            let _ = news.send(());
+        }
+        let mut handle = session.idle();
+        timeout(STATE_TIMEOUT, handle.init()).await.map_err(be)?.map_err(be)?;
+        let answer = {
+            // `_stop` tiene que seguir vivo: al soltarlo, la espera se cancela.
+            let (answer, _stop) = handle.wait_with_timeout(IDLE_RENEW);
+            answer.await.map_err(be)?
+        };
+        if matches!(answer, IdleResponse::NewData(_)) {
+            let _ = news.send(());
+        }
+        session = timeout(STATE_TIMEOUT, handle.done()).await.map_err(be)?.map_err(be)?;
     }
 }
 
@@ -467,15 +551,63 @@ async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, ski
     // Los números de secuencia crecen con la antigüedad: el más reciente es `total`.
     let last = total - skip;
     let first = last.saturating_sub(take - 1).max(1);
-    let query = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER])";
-    let fetched: Vec<_> = session.fetch(format!("{first}:{last}"), query).await.map_err(be)?.try_collect().await.map_err(be)?;
+    let fetched: Vec<_> = session.fetch(format!("{first}:{last}"), HEAD_QUERY).await.map_err(be)?.try_collect().await.map_err(be)?;
+    Ok(Page { emails: with_texts(session, &fetched, folder, account).await?, total })
+}
 
+/// Las marcas de los mensajes de una carpeta (ver [`MailBackend::state`]).
+async fn fetch_state(session: &mut ImapSession, remote: &str, limit: u32, oldest: Option<u32>) -> Result<FolderState> {
+    const QUERY: &str = "(UID FLAGS)";
+    fn read(fetched: &[Fetch]) -> impl Iterator<Item = MessageState> + '_ {
+        fetched.iter().filter_map(|f| {
+            let (unread, starred) = marks(f);
+            Some(MessageState { uid: f.uid?, unread, starred })
+        })
+    }
+
+    let total = session.examine(remote).await.map_err(be)?.exists;
+    if total == 0 {
+        return Ok(FolderState { messages: vec![], floor: 0, total });
+    }
+    let first = total.saturating_sub(limit) + 1;
+    let mut messages: Vec<MessageState> = vec![];
+    if first <= total {
+        let fetched: Vec<_> = session.fetch(format!("{first}:{total}"), QUERY).await.map_err(be)?.try_collect().await.map_err(be)?;
+        messages.extend(read(&fetched));
+        if messages.is_empty() {
+            // Creérselo borraría la carpeta entera de la pantalla.
+            return Err(BackendError("el servidor no devolvió los mensajes de la carpeta".into()));
+        }
+    }
+    let mut floor = messages.iter().map(|m| m.uid).min().unwrap_or(u32::MAX);
+    if first == 1 {
+        floor = 0;
+    } else if let Some(oldest) = oldest.filter(|&o| o < floor) {
+        let fetched: Vec<_> = session.uid_fetch(range(oldest, floor - 1), QUERY).await.map_err(be)?.try_collect().await.map_err(be)?;
+        messages.extend(read(&fetched).filter(|m| (oldest..floor).contains(&m.uid)));
+        floor = oldest;
+    }
+    Ok(FolderState { messages, floor, total })
+}
+
+/// (sin leer, destacado)
+fn marks(f: &Fetch) -> (bool, bool) {
+    let flags: Vec<_> = f.flags().collect();
+    (!flags.contains(&Flag::Seen), flags.contains(&Flag::Flagged))
+}
+
+/// Lo que se pide de cada mensaje en la primera fase.
+const HEAD_QUERY: &str = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER])";
+
+/// La segunda fase: descarga el texto de los mensajes pedidos con [`HEAD_QUERY`] en la
+/// carpeta abierta y los convierte en correos.
+async fn with_texts(session: &mut ImapSession, fetched: &[Fetch], folder: Folder, account: &str) -> Result<Vec<Email>> {
     let items: Vec<Item> = fetched
         .iter()
         .filter_map(|f| {
             let uid = f.uid?;
             let head = mime::parse_headers(f.header().unwrap_or_default());
-            let flags: Vec<_> = f.flags().collect();
+            let (unread, starred) = marks(f);
             Some(Item {
                 uid,
                 received_at: f
@@ -484,8 +616,8 @@ async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, ski
                     .or_else(|| head.sent_at.and_then(|s| Timestamp::from_second(s).ok()))
                     .unwrap_or(Timestamp::UNIX_EPOCH),
                 head,
-                unread: !flags.contains(&Flag::Seen),
-                starred: flags.contains(&Flag::Flagged),
+                unread,
+                starred,
                 attachments: f.bodystructure().map(attachments_of).unwrap_or_default(),
                 part: f.bodystructure().and_then(pick_text_part),
             })
@@ -547,7 +679,7 @@ async fn fetch_page(session: &mut ImapSession, remote: &str, folder: Folder, ski
             }
         })
         .collect();
-    Ok(Page { emails, total })
+    Ok(emails)
 }
 
 /// Correos recibidos en la bandeja cada uno de los últimos 14 días (el último es hoy).
@@ -578,10 +710,12 @@ impl MailBackend for ImapBackend {
 
     async fn overview(&self) -> Result<Overview> {
         let now = ZonedDateTime::now();
-        let mut c = self.session().await?;
-        let total = c.session.examine("INBOX").await.map_err(be)?.exists;
-        let activity = inbox_activity(&mut c.session, &now).await?;
-        Ok(Overview { now, activity, total_mails: total, newsletters: None })
+        self.query(FETCH_TIMEOUT, async |session| {
+            let total = session.examine("INBOX").await.map_err(be)?.exists;
+            let activity = inbox_activity(session, &now).await?;
+            Ok(Overview { now, activity, total_mails: total, newsletters: None })
+        })
+        .await
     }
 
     async fn folders(&self) -> Result<Vec<Folder>> {
@@ -618,6 +752,29 @@ impl MailBackend for ImapBackend {
             .ok_or_else(|| BackendError("el servidor no devolvió el texto (¿se borró el mensaje?)".into()))?;
         let (body, preview) = mime::text_to_body(&mime::decode_text_part(bytes, part.html, part.charset.as_deref(), part.encoding));
         Ok(Text { body, preview })
+    }
+
+    async fn state(&self, folder: Folder, limit: u32, oldest: Option<u32>) -> Result<FolderState> {
+        let remote = self.location_of(folder)?;
+        self.query(STATE_TIMEOUT, async |session| fetch_state(session, remote, limit, oldest).await).await
+    }
+
+    async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> Result<Vec<Email>> {
+        if uids.is_empty() {
+            return Ok(vec![]);
+        }
+        let remote = self.location_of(folder)?;
+        self.query(FETCH_TIMEOUT, async |session| {
+            session.examine(remote).await.map_err(be)?;
+            let fetched: Vec<_> = session.uid_fetch(compress_uids(uids.to_vec()), HEAD_QUERY).await.map_err(be)?.try_collect().await.map_err(be)?;
+            with_texts(session, &fetched, folder, &self.address).await
+        })
+        .await
+    }
+
+    fn watch(&self, news: UnboundedSender<()>) {
+        // Vive en el runtime del worker: se cancela sola cuando este termina.
+        tokio::spawn(idle_loop(self.provider, self.address.clone(), self.password.clone(), news));
     }
 
     async fn set_mark(&self, folder: Folder, uids: &[u32], mark: Mark, on: bool) -> Result<()> {
@@ -674,7 +831,7 @@ impl MailBackend for ImapBackend {
         let drafts = self.location_of(Folder::Drafts)?;
         let mut c = self.session().await?;
         let files = self.payloads(Some(&mut c.session), message).await?;
-        let id = smtp::new_message_id(&self.address);
+        let id = message.message_id.clone().unwrap_or_else(|| smtp::new_message_id(&self.address));
         let raw = smtp::build(&self.address, message, files, Some(&id), true).map_err(BackendError)?.formatted();
 
         // `append` no devuelve el uid nuevo (APPENDUID): se busca entre los que haya a
@@ -974,6 +1131,89 @@ mod tests {
         let creds = crate::credentials::load_real_default().unwrap().expect("inicia sesión con `termail login` antes");
         let backend = rt.block_on(ImapBackend::connect(&creds)).expect("conexión");
         (rt, backend)
+    }
+
+    /// Solo lectura: la foto de cada carpeta coincide con lo que se carga, pedir por uid
+    /// devuelve los mismos correos, y la vigilancia (`IDLE`) se conecta. Imprime cifras.
+    /// `cargo test real_account_state -- --ignored --nocapture`
+    #[test]
+    #[ignore = "usa la cuenta real y la red (solo lectura)"]
+    fn real_account_state_matches_what_is_loaded() {
+        let (rt, backend) = real_backend();
+        rt.block_on(async {
+            for folder in backend.folders().await.unwrap() {
+                let page = backend.emails(folder, 0, 10).await.unwrap();
+                let t0 = Instant::now();
+                let state = backend.state(folder, 10, None).await.unwrap();
+                println!("{:<20} {:>6} en total, foto de {} en {:.1?}", folder.name(), state.total, state.messages.len(), t0.elapsed());
+                let sorted = |mut v: Vec<(u32, bool, bool)>| {
+                    v.sort_unstable();
+                    v
+                };
+                let loaded = sorted(page.emails.iter().map(|e| (e.uid, e.unread, e.starred)).collect());
+                assert_eq!(sorted(state.messages.iter().map(|m| (m.uid, m.unread, m.starred)).collect()), loaded);
+
+                // Con uno más antiguo que la ventana, la foto llega hasta él.
+                if let Some(oldest) = loaded.first().map(|m| m.0).filter(|_| loaded.len() > 5) {
+                    let wide = backend.state(folder, 5, Some(oldest)).await.unwrap();
+                    assert_eq!(sorted(wide.messages.iter().map(|m| (m.uid, m.unread, m.starred)).collect()), loaded);
+                }
+                let some: Vec<u32> = loaded.iter().step_by(3).map(|m| m.0).collect();
+                let mut got: Vec<u32> = backend.emails_by_uid(folder, &some).await.unwrap().iter().map(|e| e.uid).collect();
+                got.sort_unstable();
+                assert_eq!(got, some);
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let t0 = Instant::now();
+            backend.watch(tx);
+            timeout(Duration::from_secs(30), rx.recv()).await.expect("la vigilancia no se conectó");
+            println!("vigilando la bandeja a los {:.1?}", t0.elapsed());
+
+            // Una sesión que quedó a medias se cambia por otra.
+            backend.conn.lock().await.broken = true;
+            assert!(backend.state(Folder::Inbox, 1, None).await.is_ok());
+        });
+        rt.block_on(backend.close());
+    }
+
+    /// Crea un correo en la bandeja desde OTRA sesión (como si fuera la web), lo marca y
+    /// lo borra, y comprueba que la primera se entera de cada cosa, aviso incluido.
+    /// `cargo test real_account_sees -- --ignored --nocapture`
+    #[test]
+    #[ignore = "usa la cuenta real: crea y borra un correo de prueba"]
+    fn real_account_sees_outside_changes() {
+        let (rt, backend) = real_backend();
+        rt.block_on(async {
+            let creds = crate::credentials::load_real_default().unwrap().unwrap();
+            let web = ImapBackend::connect(&creds).await.unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            backend.watch(tx);
+            timeout(Duration::from_secs(30), rx.recv()).await.expect("la vigilancia no se conectó");
+            tokio::time::sleep(Duration::from_secs(2)).await; // que llegue a abrir IDLE
+
+            let id = test_message_id();
+            let raw = format!("From: {a}\r\nTo: {a}\r\nSubject: termail: prueba de avisos (se borra sola)\r\nMessage-ID: <{id}>\r\n\r\nPrueba.\r\n", a = web.address);
+            web.session().await.unwrap().session.append("INBOX", None, None, raw.as_bytes()).await.unwrap();
+            let t0 = Instant::now();
+            let noticed = timeout(Duration::from_secs(60), rx.recv()).await;
+            let uid = find(&web, "INBOX", &id, true).await.expect("el mensaje de prueba está en la bandeja");
+            println!("aviso: {:?} a los {:.1?}", noticed.is_ok(), t0.elapsed());
+
+            let seen = backend.state(Folder::Inbox, 20, None).await.unwrap();
+            let there = seen.messages.iter().any(|m| m.uid == uid && m.unread);
+            web.set_mark(Folder::Inbox, &[uid], Mark::Flagged, true).await.unwrap();
+            let marked = backend.state(Folder::Inbox, 20, None).await.unwrap().messages.iter().any(|m| m.uid == uid && m.starred);
+            let trashed = web.move_to(Folder::Inbox, &[uid], Folder::Trash).await.unwrap()[0].1;
+            let left = !backend.state(Folder::Inbox, 20, None).await.unwrap().messages.iter().any(|m| m.uid == uid);
+            let in_trash = backend.state(Folder::Trash, 20, None).await.unwrap().messages.iter().any(|m| m.uid == trashed);
+            purge(&web, trashed).await;
+            let purged = !backend.state(Folder::Trash, 20, None).await.unwrap().messages.iter().any(|m| m.uid == trashed);
+            web.close().await;
+            // Las comprobaciones, al final: así el correo de prueba se borra aunque fallen.
+            assert!(noticed.is_ok(), "Gmail no avisó del correo nuevo");
+            assert!(there && marked && left && in_trash && purged, "{there} {marked} {left} {in_trash} {purged}");
+        });
+        rt.block_on(backend.close());
     }
 
     fn test_message_id() -> String {

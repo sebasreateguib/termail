@@ -7,7 +7,7 @@ use jiff::civil::date;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 
-use crate::backend::{BackendError, MailBackend, Mark, Outgoing, Overview, Page, Result, Source, Text};
+use crate::backend::{BackendError, FolderState, MailBackend, Mark, Outgoing, Overview, Page, Result, Source, Text};
 use crate::model::*;
 use crate::theme;
 
@@ -499,6 +499,18 @@ impl MailBackend for MockBackend {
     async fn full_text(&self, _folder: Folder, _uid: u32) -> Result<Text> {
         Err(BackendError("los datos de prueba no tienen texto completo".into()))
     }
+
+    async fn state(&self, folder: Folder, _limit: u32, _oldest: Option<u32>) -> Result<FolderState> {
+        // Los correos de prueba no tienen uid: no hay nada que comparar.
+        let total = emails().iter().filter(|e| e.folder == folder).count() as u32;
+        Ok(FolderState { messages: vec![], floor: u32::MAX, total })
+    }
+
+    async fn emails_by_uid(&self, _folder: Folder, _uids: &[u32]) -> Result<Vec<Email>> {
+        Ok(vec![])
+    }
+
+    fn watch(&self, _news: tokio::sync::mpsc::UnboundedSender<()>) {}
 
     async fn set_mark(&self, _folder: Folder, uids: &[u32], _mark: Mark, _on: bool) -> Result<()> {
         Self::check(uids)

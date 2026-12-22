@@ -8,8 +8,15 @@
 //! mostrarse enseguida; después el resto, poco a poco. Entre un trozo y otro
 //! atiende las peticiones que hayan llegado (por ejemplo, el texto completo de un
 //! correo que se acaba de abrir, o archivar uno).
+//!
+//! Con todo cargado, revisa cada poco qué cambió en el servidor (lo que se hizo desde la
+//! web o el móvil, los correos nuevos). Si el servidor avisa de algo, no espera.
+//!
+//! El orden de los eventos es el orden en que pasaron las cosas en el servidor: si al
+//! llegar un [`Event::Folder`] la interfaz aún espera la respuesta a un cambio, es que
+//! esa foto de la carpeta se hizo antes del cambio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::mpsc;
 use std::thread;
@@ -18,7 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::backend::{BackendError, MailBackend, Mark, Outgoing, Overview, Text};
+use crate::backend::{BackendError, FolderState, MailBackend, Mark, Outgoing, Overview, Text};
 use crate::model::{Account, Email, Folder};
 
 #[derive(Debug)]
@@ -27,6 +34,8 @@ pub enum Request {
     FullText { folder: Folder, uid: u32 },
     /// Un cambio que pidió el usuario. La respuesta llega como [`Event::Changed`] con el mismo `id`.
     Change { id: u64, change: Change },
+    /// Mirar ya qué cambió en el servidor. Responde con [`Event::Synced`] o [`Event::SyncFailed`].
+    Refresh,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +61,12 @@ pub enum Event {
     Emails { folder: Folder, emails: Vec<Email>, total: u32, target: u32 },
     /// Terminó la carga inicial.
     Done,
+    /// Cómo está ahora una carpeta en el servidor, con los correos que no se habían mandado.
+    Folder { folder: Folder, state: FolderState, fresh: Vec<Email> },
+    /// Se revisaron todas las carpetas.
+    Synced,
+    /// No se pudo revisar. Se volverá a intentar solo.
+    SyncFailed(String),
     FullText { folder: Folder, uid: u32, result: Result<Text, String> },
     /// Cómo salió un [`Request::Change`]. Si fue un movimiento, trae los pares
     /// (uid viejo, uid nuevo) que haya dicho el servidor; si no, va vacío.
@@ -69,12 +84,22 @@ pub struct Plan {
     pub inbox_limit: u32,
     pub inbox_chunk: u32,
     pub other_limit: u32,
+    /// Cada cuánto se revisa qué cambió en el servidor, si nadie avisa antes.
+    pub refresh: Duration,
 }
 
 impl Default for Plan {
     fn default() -> Self {
-        Self { inbox_limit: 200, inbox_chunk: 50, other_limit: 30 }
+        Self { inbox_limit: 200, inbox_chunk: 50, other_limit: 30, refresh: Duration::from_secs(60) }
     }
+}
+
+/// Lo que se espera tras un aviso del servidor antes de revisar: suelen venir varios juntos.
+const NEWS_DELAY: Duration = Duration::from_millis(500);
+
+/// Cuánto esperar para revisar otra vez después de `failures` fallos seguidos.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(15 * 2u64.pow(failures.saturating_sub(1).min(5))).min(Duration::from_secs(5 * 60))
 }
 
 impl Plan {
@@ -139,6 +164,12 @@ struct Channel {
     requests: UnboundedReceiver<Request>,
     /// Cuántos correos ha sacado el usuario de cada carpeta mientras se cargaba.
     removed: HashMap<Folder, u32>,
+    /// Los uid de cada carpeta que ya tiene la interfaz: no hay que descargarlos otra vez.
+    known: HashMap<Folder, HashSet<u32>>,
+    /// Cuántos correos tenía la bandeja la última vez que se mandaron las cifras.
+    inbox_total: u32,
+    /// El usuario pidió revisar ya.
+    refresh: bool,
 }
 
 impl Channel {
@@ -169,8 +200,12 @@ impl Channel {
                     Change::Mark { folder, uids, mark, on } => backend.set_mark(folder, &uids, mark, on).await.map(|()| vec![]),
                     Change::Move { from, uids, to } => {
                         let moved = backend.move_to(from, &uids, to).await;
-                        if moved.is_ok() && from != to {
+                        if let Ok(pairs) = &moved
+                            && from != to
+                        {
                             *self.removed.entry(from).or_default() += uids.len() as u32;
+                            // La interfaz ya tiene el correo: solo cambió de sitio.
+                            self.known.entry(to).or_default().extend(pairs.iter().map(|&(_, new)| new));
                         }
                         moved
                     }
@@ -192,6 +227,7 @@ impl Channel {
                 };
                 self.send(Event::Changed { id, result: result.map_err(|e| e.to_string()) });
             }
+            Request::Refresh => self.refresh = true,
         }
     }
 }
@@ -202,7 +238,7 @@ where
     Fut: Future<Output = crate::backend::Result<B>>,
     F: FnOnce() -> Fut,
 {
-    let mut ch = Channel { events, requests, removed: HashMap::new() };
+    let mut ch = Channel { events, requests, removed: HashMap::new(), known: HashMap::new(), inbox_total: 0, refresh: false };
     ch.send(Event::Status("Conectando…".into()));
     let backend = match connect().await {
         Ok(b) => b,
@@ -216,16 +252,77 @@ where
     match load(&plan, &backend, &mut ch).await {
         Ok(true) => {
             ch.send(Event::Done);
-            // Carga terminada: a partir de aquí solo se atienden peticiones.
-            while let Some(request) = ch.requests.recv().await {
-                ch.serve(&backend, request).await;
-            }
+            keep_in_sync(&plan, &backend, &mut ch).await;
         }
         Ok(false) => {} // la interfaz se fue a mitad de la carga
         Err(e) => ch.send(Event::Failed(e.to_string())),
     }
     backend.close().await;
     ch.send(Event::Closed);
+}
+
+/// Con todo cargado: atiende peticiones y mantiene la interfaz al día hasta que se cierre.
+async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel) {
+    let (news_tx, mut news) = unbounded_channel();
+    backend.watch(news_tx);
+    let mut next = tokio::time::Instant::now() + plan.refresh;
+    let mut failures = 0;
+    loop {
+        tokio::select! {
+            biased;
+            request = ch.requests.recv() => match request {
+                Some(request) => ch.serve(backend, request).await,
+                None => return,
+            },
+            Some(()) = news.recv() => next = next.min(tokio::time::Instant::now() + NEWS_DELAY),
+            () = tokio::time::sleep_until(next) => ch.refresh = true,
+        }
+        if !ch.refresh {
+            continue;
+        }
+        // Los avisos de antes de empezar quedan cubiertos por esta revisión.
+        while news.try_recv().is_ok() {}
+        let wait = match sync(plan, backend, ch).await {
+            Ok(true) => {
+                failures = 0;
+                ch.send(Event::Synced);
+                plan.refresh
+            }
+            Ok(false) => return,
+            Err(e) => {
+                failures += 1;
+                ch.send(Event::SyncFailed(e.to_string()));
+                retry_delay(failures)
+            }
+        };
+        ch.refresh = false;
+        next = tokio::time::Instant::now() + wait;
+    }
+}
+
+/// Mira qué cambió en cada carpeta desde la última vez y descarga solo los correos
+/// que faltan. `Ok(false)` si la interfaz se fue antes de terminar.
+async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel) -> Result<bool, BackendError> {
+    for folder in backend.folders().await? {
+        let (limit, _) = plan.for_folder(folder);
+        let known = ch.known.get(&folder).cloned().unwrap_or_default();
+        let state = backend.state(folder, limit, known.iter().min().copied()).await?;
+        let missing: Vec<u32> = state.messages.iter().map(|m| m.uid).filter(|u| !known.contains(u)).collect();
+        let fresh = if missing.is_empty() { vec![] } else { backend.emails_by_uid(folder, &missing).await? };
+
+        let changed = folder == Folder::Inbox && (!fresh.is_empty() || state.total != ch.inbox_total);
+        let total = state.total;
+        ch.known.insert(folder, state.messages.iter().map(|m| m.uid).collect());
+        ch.send(Event::Folder { folder, state, fresh });
+        if changed {
+            ch.send(Event::Overview(backend.overview().await?));
+            ch.inbox_total = total;
+        }
+        if !ch.serve_pending(backend).await {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// La carga inicial. `Ok(false)` si la interfaz se fue antes de terminar.
@@ -242,6 +339,10 @@ async fn load<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel) -> Res
         while skip < limit {
             let page = backend.emails(folder, skip, chunk.min(limit - skip)).await?;
             let got = page.emails.len() as u32;
+            ch.known.entry(folder).or_default().extend(page.emails.iter().map(|e| e.uid).filter(|&u| u != 0));
+            if folder == Folder::Inbox {
+                ch.inbox_total = page.total;
+            }
             ch.send(Event::Emails { folder, emails: page.emails, total: page.total, target: limit.min(page.total) });
             skip += got;
 
@@ -297,7 +398,7 @@ mod tests {
     #[test]
     fn loads_the_inbox_in_chunks_then_the_rest() {
         // El mock tiene 11 correos en la bandeja: con trozos de 4 son 3 trozos (4, 4 y 3).
-        let w = mock_worker(Plan { inbox_limit: 100, inbox_chunk: 4, other_limit: 30 });
+        let w = mock_worker(Plan { inbox_limit: 100, inbox_chunk: 4, ..Plan::default() });
         let events = collect(&w, |e| matches!(e, Event::Done));
 
         assert!(matches!(&events[0], Event::Status(s) if s == "Conectando…"), "{events:?}");
@@ -322,7 +423,7 @@ mod tests {
 
     #[test]
     fn the_load_limit_is_respected() {
-        let w = mock_worker(Plan { inbox_limit: 5, inbox_chunk: 50, other_limit: 1 });
+        let w = mock_worker(Plan { inbox_limit: 5, other_limit: 1, ..Plan::default() });
         let events = collect(&w, |e| matches!(e, Event::Done));
         let per_folder = |f: Folder| -> usize {
             events.iter().filter_map(|e| match e { Event::Emails { folder, emails, .. } if *folder == f => Some(emails.len()), _ => None }).sum()
@@ -361,6 +462,11 @@ mod tests {
         assert_eq!(results[1], (2, Ok(vec![(5, 1005), (6, 1006)])));
         assert!(matches!(&results[2], (3, Err(m)) if m.contains("ya no existe")), "{results:?}");
         w.shutdown(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn retries_wait_longer_each_time_up_to_five_minutes() {
+        assert_eq!([1, 2, 3, 5, 40].map(|n| retry_delay(n).as_secs()), [15, 30, 60, 240, 300]);
     }
 
     #[test]

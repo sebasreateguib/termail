@@ -87,7 +87,13 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         .filter(|n| n.status == SubStatus::Subscribed)
         .map(|n| n.count)
         .sum();
-    let label = if w >= 52 { " correos de newsletters este año   " } else { " de newsletters este año  " };
+    // Con una cuenta real solo se cuentan los correos cargados, no los de todo el año.
+    let label = match (app.newsletters_fixed, w >= 52) {
+        (true, true) => " correos de newsletters este año   ",
+        (true, false) => " de newsletters este año  ",
+        (false, true) => " newsletters entre los cargados   ",
+        (false, false) => " newsletters cargadas  ",
+    };
     let newsletters = vec![
         Span::styled(text::thousands(pending), Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
         Span::styled(label, Style::new().fg(MUTED)),

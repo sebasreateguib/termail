@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use super::{panel, text};
 use crate::app::{App, Focus, SidebarItem};
 use crate::model::Folder;
+use crate::sync::Phase;
 use crate::theme::*;
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
@@ -97,15 +98,22 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
         y += 1;
     }
 
-    // Estado de la caché local, abajo del todo.
+    // Cómo va la sincronización y cuánto hay cargado, abajo del todo.
+    let (icon, color, status) = match &app.sync.phase {
+        Phase::Loading => ("⟳ ", ACCENT, "Descargando…"),
+        Phase::Failed(_) => ("✗ ", RED, "Sin conexión"),
+        Phase::Done if app.sync.trouble.is_some() => ("✗ ", YELLOW, "Sin conexión"),
+        Phase::Done if app.changes.in_flight() > 0 => ("⟳ ", ACCENT, "Guardando cambios…"),
+        Phase::Done => ("⟳ ", GREEN, "Todo sincronizado"),
+    };
     let card = [
         Line::from(Span::styled("─".repeat(inner.width as usize), Style::new().fg(BORDER))),
         Line::from(vec![
-            Span::styled("⟳ ", Style::new().fg(GREEN)),
-            Span::styled("Todo sincronizado", Style::new().fg(SUBTEXT)),
+            Span::styled(icon, Style::new().fg(color)),
+            Span::styled(status, Style::new().fg(SUBTEXT)),
         ]),
-        Line::from(Span::styled("2,341 correos en local", Style::new().fg(MUTED))),
-        Line::from(Span::styled("búsqueda sin conexión", Style::new().fg(MUTED))),
+        Line::from(Span::styled(format!("{} correos cargados", text::thousands(app.emails.len() as u32)), Style::new().fg(MUTED))),
+        Line::from(Span::styled(format!("{} en la bandeja", text::thousands(app.total_mails)), Style::new().fg(MUTED))),
     ];
     let card_h = card.len() as u16;
     if bottom > y + card_h {

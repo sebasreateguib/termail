@@ -167,6 +167,14 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
             Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
             Span::styled("guardando en el servidor… ", Style::new().fg(SUBTEXT)),
         ]),
+        Phase::Done if app.sync.refreshing => right.extend([
+            Span::styled(format!("{} ", splash::SPINNER[(app.frame % 10) as usize]), Style::new().fg(ACCENT)),
+            Span::styled("actualizando… ", Style::new().fg(SUBTEXT)),
+        ]),
+        Phase::Done if app.sync.trouble.is_some() => right.extend([
+            Span::styled("✗ ", Style::new().fg(YELLOW)),
+            Span::styled(format!("sin conexión, reintentando · datos de {} ", sync::ago(app.sync.synced_at)), Style::new().fg(YELLOW)),
+        ]),
         Phase::Done => right.extend([
             Span::styled("⟳ ", Style::new().fg(GREEN)),
             Span::styled(format!("sincronizado {} ", sync::ago(app.sync.synced_at)), Style::new().fg(MUTED)),

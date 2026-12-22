@@ -102,6 +102,7 @@ impl ComposeState {
             in_reply_to: self.in_reply_to.clone(),
             attachments: self.attachments.clone(),
             replaces_draft: None,
+            message_id: None,
         }
     }
 

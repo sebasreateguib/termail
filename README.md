@@ -131,7 +131,8 @@ enum Auth {
 - [x] **Fase 0, base:** iniciar sesión (contraseña de aplicación en el llavero), listar la bandeja, leer un correo en texto plano. *(Con Gmail. La interfaz sale en cuanto llegan los 50 correos más recientes de la bandeja; el resto (hasta 200 en la bandeja y 30 por carpeta) se descarga en segundo plano, y el texto completo de un correo largo se pide al abrirlo.)*
 - [x] **Acciones sincronizadas:** leído/no leído, destacar, archivar y papelera se guardan en Gmail.
 - [x] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos, y borradores guardados en el servidor.
-- [ ] **Fase 2, búsqueda:** caché en SQLite, sincronización y búsqueda instantánea.
+- [x] **Actualización automática:** los correos nuevos y lo que haces en la web o el móvil aparecen solos.
+- [ ] **Fase 2, búsqueda:** caché en SQLite y búsqueda instantánea.
 - [ ] **Fase 3, ordenar la bandeja:** baja de newsletters en bloque, filtro de remitentes nuevos, deshacer envío.
 - [ ] **Fase 4, visor:** imágenes, GIFs animados y visor de HTML.
 - [ ] **Fase 5:** posponer correos.
@@ -151,6 +152,17 @@ cargo run -- folders              # las carpetas del servidor y cuál es cuál e
 `login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
 
 Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «guardando en el servidor…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría. Darse de baja de newsletters sigue siendo solo local.
+
+### Actualización automática
+
+termail se entera solo de lo que pasa fuera: correos nuevos, leídos, destacados, movidos o borrados desde la web o el móvil.
+
+- **La bandeja:** una segunda conexión espera los avisos de Gmail (`IDLE`), así que lo nuevo no espera a la revisión de cada minuto. Gmail puede tardar unos segundos o cerca de medio minuto en avisar.
+- **Todas las carpetas:** se revisan cada minuto y con cada aviso. Solo se piden los identificadores y las marcas; se descargan únicamente los correos que faltan.
+- **`R`** revisa en el momento.
+- **Si se cae la conexión,** la cabecera lo dice y termail sigue intentándolo. Lo cargado se queda a la vista.
+
+En Gmail, «Archivo» solo muestra lo que archivaste desde termail en esta sesión, y no se revisa.
 
 ### Redactar
 
@@ -177,6 +189,6 @@ cargo test                    # pruebas
 cargo test -- --ignored       # además, las que usan red y el llavero
 ```
 
-Entre las ignoradas, `real_account_changes_roundtrip`, `real_account_sends_to_itself` y `real_account_drafts_roundtrip` escriben en tu cuenta de verdad: crean un correo o un borrador de prueba (o se envían uno), comprueban marcas, archivar, papelera, envío y borradores con adjuntos contra Gmail, y lo borran al terminar.
+Entre las ignoradas, `real_account_changes_roundtrip`, `real_account_sends_to_itself`, `real_account_drafts_roundtrip` y `real_account_sees_outside_changes` escriben en tu cuenta de verdad: crean un correo o un borrador de prueba (o se envían uno), comprueban marcas, archivar, papelera, envío y borradores con adjuntos contra Gmail, y lo borran al terminar.
 
 Requiere Rust 1.85 o superior (edición 2024).
