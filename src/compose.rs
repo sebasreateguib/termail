@@ -440,20 +440,24 @@ pub fn body_text(e: &Email) -> String {
     let parts: Vec<String> = e
         .body
         .iter()
-        .map(|b| match b {
-            Block::Text(s) | Block::Heading(s) => s.clone(),
-            Block::Quote(s) => s.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
-            Block::Banner { title, subtitle, .. } => format!("{title}\n{subtitle}"),
-            Block::Image { name, .. } => format!("[image: {name}]"),
-            Block::Table { headers, rows } => std::iter::once(headers).chain(rows).map(|r| r.join(" | ")).collect::<Vec<_>>().join("\n"),
-            Block::Button(label, n) => format!("[{label}] [{n}]"),
-            Block::Links(links) => links.iter().enumerate().map(|(i, l)| format!("[{}] {l}", i + 1)).collect::<Vec<_>>().join("\n"),
-            Block::List(items) => items.iter().map(|i| format!("• {i}")).collect::<Vec<_>>().join("\n"),
-        })
+        .map(block_text)
         .collect();
     let text = parts.join("\n\n");
     // Lo que pone el lector cuando el mensaje no tiene texto.
     if text == "(no text)" { String::new() } else { text }
+}
+
+pub fn block_text(b: &Block) -> String {
+    match b {
+        Block::Text(s) | Block::Heading(s) => s.clone(),
+        Block::Quote(s) => s.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
+        Block::Banner { title, subtitle, .. } => format!("{title}\n{subtitle}"),
+        Block::Image { name, .. } => format!("[image: {name}]"),
+        Block::Table { headers, rows } => std::iter::once(headers).chain(rows).map(|r| r.join(" | ")).collect::<Vec<_>>().join("\n"),
+        Block::Button(label, n) => format!("[{label}] [{n}]"),
+        Block::Links(links) => links.iter().enumerate().map(|(i, l)| format!("[{}] {l}", i + 1)).collect::<Vec<_>>().join("\n"),
+        Block::List(items) => items.iter().map(|i| format!("• {i}")).collect::<Vec<_>>().join("\n"),
+    }
 }
 
 /// La copia local de un borrador en la carpeta Borradores.

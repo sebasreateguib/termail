@@ -575,9 +575,10 @@ async fn fetch_state(session: &mut ImapSession, remote: &str, folder: Folder, li
     type Marks = HashMap<u32, (bool, bool)>;
     let read = |fetched: &[Fetch], into: &mut Marks| into.extend(fetched.iter().filter_map(|f| Some((f.uid?, marks(f)))));
 
-    let total = session.examine(remote).await.map_err(be)?.exists;
+    let opened = session.examine(remote).await.map_err(be)?;
+    let (total, validity) = (opened.exists, opened.uid_validity.unwrap_or(0));
     if total == 0 {
-        return Ok(FolderState { messages: vec![], total });
+        return Ok(FolderState { messages: vec![], total, validity });
     }
     let tabs = if folder == Folder::Inbox && limit > 0 { Some(search_tabs(session).await?) } else { None };
 
@@ -613,7 +614,7 @@ async fn fetch_state(session: &mut ImapSession, remote: &str, folder: Folder, li
         .filter(|(uid, _)| wanted.contains(uid))
         .map(|(uid, (unread, starred))| MessageState { uid, unread, starred, tab: tabs.as_ref().and_then(|t| t.get(&uid)).copied().unwrap_or_default() })
         .collect();
-    Ok(FolderState { messages, total })
+    Ok(FolderState { messages, total, validity })
 }
 
 /// (sin leer, destacado)
@@ -1067,7 +1068,7 @@ mod tests {
         let mut tabs: HashMap<u32, Tab> = (100..200).map(|u| (u, Tab::Promotions)).collect();
         tabs.extend([(3, Tab::Primary), (1, Tab::Primary), (2, Tab::Primary), (50, Tab::Social)]);
         assert_eq!(newest_per_tab(&tabs, 4), vec![3, 2, 199, 50]);
-        assert_eq!(newest_per_tab(&tabs, 0), vec![]);
+        assert!(newest_per_tab(&tabs, 0).is_empty());
     }
 
     #[test]
@@ -1248,6 +1249,47 @@ mod tests {
             assert!(b.state(Folder::Inbox, 1, &[]).await.is_ok());
             b.close().await;
         });
+    }
+
+    #[test]
+    #[ignore = "usa la cuenta real y la red (solo lectura)"]
+    fn real_account_opens_from_the_cache() {
+        use crate::app::App;
+        use crate::cache::{self, tests::TempDir};
+        use crate::sync::Phase;
+        use crate::worker::{self, Plan};
+
+        // Una caché temporal: se borra al terminar y no toca la de verdad.
+        let dir = TempDir::new();
+        let mut before: Vec<(Folder, u32, String)> = vec![];
+        for round in 1..=2 {
+            let creds = crate::credentials::load_real_default().unwrap().expect("inicia sesión con `termail login` antes");
+            let started = Instant::now();
+            let (cache, saved) = dir.open(&creds.address, Plan::default().keep());
+            let known = cache::uids_of(&saved.emails);
+            let account = Account { address: creds.address.clone() };
+            let w = worker::spawn_with(Plan::default(), Some(cache), known, move || async move { ImapBackend::connect(&creds).await });
+            let mut app = App::connecting(account, w);
+            app.restore(saved);
+            let (usable, shown) = (started.elapsed(), app.emails.len());
+            while app.sync.phase == Phase::Loading {
+                assert!(started.elapsed() < Duration::from_secs(120), "la carga no terminó");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(app.sync.phase, Phase::Done);
+            println!("apertura {round}: {shown} correos a la vista en {usable:.1?}; al día en {:.1?} ({} correos)", started.elapsed(), app.emails.len());
+            let mut now: Vec<_> = app.emails.iter().map(|e| (e.folder, e.uid, format!("{:?}{:?}{}", e.body, e.tab, e.subject))).collect();
+            now.sort_by_key(|(f, u, _)| (f.name(), *u));
+            if round == 2 {
+                assert!(shown > 0);
+                let same = now.iter().filter(|e| before.contains(e)).count();
+                println!("iguales a los de la primera: {same} de {}", now.len());
+                assert!(same + 20 >= now.len(), "lo guardado no coincide con lo descargado");
+            }
+            before = now;
+            app.shutdown();
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod attachments;
 mod changes;
 mod compose;
 mod backend;
+mod cache;
 mod credentials;
 mod dates;
 mod folders;
@@ -56,8 +57,14 @@ fn build_app(force_mock: bool) -> io::Result<App> {
         match credentials::load_default() {
             Ok(Some(creds)) => {
                 let account = model::Account { address: creds.address.clone() };
-                let worker = worker::spawn(worker::Plan::default(), move || async move { imap_backend::ImapBackend::connect(&creds).await });
-                return Ok(App::connecting(account, worker));
+                let plan = worker::Plan::default();
+                // Lo que se vio la última vez sale ya; el servidor dirá qué cambió.
+                let (cache, saved) = cache::open_default(&creds.address, plan.keep()).unzip();
+                let saved = saved.unwrap_or_default();
+                let worker = worker::spawn_with(plan, cache, cache::uids_of(&saved.emails), move || async move { imap_backend::ImapBackend::connect(&creds).await });
+                let mut app = App::connecting(account, worker);
+                app.restore(saved);
+                return Ok(app);
             }
             Ok(None) => eprintln!("Not signed in: showing sample data (use `termail login`)."),
             Err(e) => eprintln!("Couldn't read the keychain ({e}): showing sample data."),

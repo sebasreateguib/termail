@@ -276,6 +276,7 @@ impl App {
     // ── Teclado ─────────────────────────────────────────────────────────
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        self.sync.untouched = false;
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             // Lo que se estaba escribiendo no se pierde: queda en Borradores.
             if let Overlay::Compose(state) = std::mem::replace(&mut self.overlay, Overlay::None)

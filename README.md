@@ -132,7 +132,8 @@ enum Auth {
 - [x] **Fase 1, enviar:** redactar, responder y reenviar, con adjuntos, y borradores guardados en el servidor.
 - [x] **Actualización automática:** los correos nuevos y lo que haces en la web o el móvil aparecen solos.
 - [x] **Pestañas de Gmail:** Principal, Promociones, Social y Notificaciones, como en la web.
-- [ ] **Fase 2, búsqueda:** caché en SQLite y búsqueda instantánea.
+- [x] **Adjuntos recibidos:** abrirlos y guardarlos.
+- [ ] **Fase 2, búsqueda:** caché en SQLite *(hecho: termail abre con lo que ya tenía)* y búsqueda instantánea en todo el correo *(falta: hoy busca en los correos cargados)*.
 - [ ] **Fase 3, ordenar la bandeja:** filtro de remitentes nuevos, deshacer envío.
 - [ ] **Fase 4, visor:** imágenes, GIFs animados y visor de HTML.
 - [ ] **Fase 5:** posponer correos.
@@ -147,13 +148,22 @@ La interfaz está en inglés; los correos se muestran tal como llegan.
 
 ```sh
 cargo run -- login tu@gmail.com   # pide la contraseña de aplicación (no se muestra)
-cargo run -- logout               # borra la contraseña del llavero
+cargo run -- logout               # borra la contraseña del llavero y los correos guardados
 cargo run -- folders              # las carpetas del servidor y cuál es cuál en termail
 ```
 
 `login` comprueba la contraseña entrando de verdad en la bandeja de entrada y solo entonces la guarda en el llavero. Por ahora solo funciona con Gmail.
 
 Con una sesión iniciada, termail abre al instante y habla con el servidor desde un hilo aparte (`src/worker.rs`): la cabecera muestra el avance y, si no hay conexión, lo dice en vez de quedarse esperando. Las acciones se ven al instante y se guardan en Gmail en segundo plano (`src/changes.rs`): leído/no leído (`u`, o al abrir un correo), destacar (`s`), archivar (`e`), papelera (`d`) y enviar (`Ctrl+S`, por SMTP con la misma contraseña de aplicación). Mientras se guardan, la cabecera dice «saving to the server…»; si Gmail rechaza un cambio o se pierde la conexión, se deshace y se avisa, y un correo que no se pudo enviar vuelve a abrirse con su borrador. En Gmail, archivar es quitar la etiqueta de la bandeja (el correo pasa a «Todos»); por seguridad, un correo archivado solo se puede mandar a la papelera o a spam, porque sacarlo de «Todos» lo borraría.
+
+### Correos guardados en el equipo
+
+Los correos descargados se guardan en una base de datos SQLite (`src/cache.rs`), así que la próxima vez termail abre con ellos al instante y solo pide a Gmail lo que cambió. Sin conexión se pueden leer, pero no cambiar.
+
+- **Dónde:** `~/Library/Caches/termail/` en macOS; en Linux, `~/.cache/termail/`.
+- **Privacidad:** están **sin cifrar**, aunque solo tu usuario puede leer el archivo. `termail logout` los borra.
+- **Cuánto:** los 100 más recientes de cada pestaña y carpeta. Los adjuntos no se guardan.
+- Es una copia: si se borra o se estropea, se descarga otra vez.
 
 ### Pestañas de la bandeja
 
@@ -210,4 +220,4 @@ cargo test -- --ignored       # además, las que usan red y el llavero
 
 Entre las ignoradas, `real_account_changes_roundtrip`, `real_account_sends_to_itself`, `real_account_drafts_roundtrip` y `real_account_sees_outside_changes` escriben en tu cuenta de verdad: crean un correo o un borrador de prueba (o se envían uno), comprueban marcas, archivar, papelera, envío y borradores con adjuntos contra Gmail, y lo borran al terminar.
 
-Requiere Rust 1.85 o superior (edición 2024).
+Requiere Rust 1.93 o superior (edición 2024) y un compilador de C, para SQLite.

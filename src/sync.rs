@@ -8,6 +8,7 @@ use jiff::ZonedDateTime;
 
 use crate::app::{Focus, SPLASH_TIME, ToastKind};
 use crate::backend::{self, MessageState};
+use crate::cache::Saved;
 use crate::model::{Account, Email, Folder};
 use crate::worker::{Event, Request, Worker};
 
@@ -38,6 +39,10 @@ pub struct Sync {
     pub trouble: Option<String>,
     /// El usuario pidió actualizar y aún no hay respuesta.
     pub refreshing: bool,
+    /// Se abrió con los correos guardados en el equipo.
+    pub restored: bool,
+    /// Desde que se abrió no se pulsó nada: lo nuevo que llegue se pone a la vista.
+    pub untouched: bool,
     clock_at: Instant,
 }
 
@@ -54,6 +59,8 @@ impl Sync {
             synced_at: now.checked_sub(Duration::from_secs(60)),
             trouble: None,
             refreshing: false,
+            restored: false,
+            untouched: false,
             clock_at: now,
         }
     }
@@ -104,6 +111,22 @@ impl crate::app::App {
         app.worker = Some(worker);
         app.sync = Sync::connecting();
         app
+    }
+
+    /// Pone los correos guardados la última vez. Con ellos no hace falta pantalla de
+    /// inicio: la interfaz se puede usar ya, mientras se pregunta al servidor qué cambió.
+    pub fn restore(&mut self, saved: Saved) {
+        if let Some((activity, total)) = saved.figures {
+            (self.activity, self.total_mails) = (activity, total);
+        }
+        if saved.emails.is_empty() {
+            return;
+        }
+        self.merge(saved.emails);
+        self.sync.first_chunk = true;
+        self.sync.restored = true;
+        self.sync.untouched = true;
+        self.splash = None;
     }
 
     /// Termina el hilo del servidor y cierra la sesión (espera un poco como mucho).
@@ -247,7 +270,9 @@ impl crate::app::App {
             self.emails.push(e);
         }
         self.emails.sort_by_key(|e| std::cmp::Reverse(e.received_at));
-        if let Some(id) = selected
+        if self.sync.untouched {
+            self.list_idx = 0;
+        } else if let Some(id) = selected
             && let Some(pos) = self.visible().iter().position(|&i| self.emails[i].id == id)
         {
             self.list_idx = pos;
@@ -328,7 +353,7 @@ impl crate::app::App {
     pub fn text_note(&self, e: &Email) -> Option<TextNote> {
         let size = e.partial?;
         let key = (e.folder, e.uid);
-        Some(if self.fulltext.failed.contains(&key) {
+        Some(if self.fulltext.failed.contains(&key) || matches!(self.sync.phase, Phase::Failed(_)) {
             TextNote::Failed
         } else if self.fulltext.requested.contains(&key) {
             TextNote::Downloading
@@ -525,6 +550,8 @@ mod tests {
         /// Los uid que se descargaron enteros después de la carga.
         downloaded: Vec<u32>,
         down: bool,
+        /// Cuántas veces se volvió a numerar cada carpeta.
+        renumbered: u32,
         news: Option<UnboundedSender<()>>,
     }
 
@@ -573,7 +600,7 @@ mod tests {
                 .filter(|(n, e)| *n < limit as usize || known.contains(&e.uid))
                 .map(|(_, e)| MessageState { uid: e.uid, unread: e.unread, starred: e.starred, tab: e.tab })
                 .collect();
-            Ok(FolderState { messages, total: all.len() as u32 })
+            Ok(FolderState { messages, total: all.len() as u32, validity: 1 + self.0.lock().unwrap().renumbered })
         }
         async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> backend::Result<Vec<Email>> {
             let found = self.list(folder)?.into_iter().filter(|e| uids.contains(&e.uid)).collect();
@@ -822,5 +849,131 @@ mod tests {
         assert_eq!(ago(at(61)), "1 min ago");
         assert_eq!(ago(at(3 * 60 + 5)), "3 min ago");
         assert_eq!(ago(at(2 * 3600 + 10)), "2 h ago");
+    }
+
+    // ── Caché ───────────────────────────────────────────────────────────
+
+    use crate::cache::{self, tests::TempDir};
+
+    /// Abre termail como lo hace `main`: con lo guardado y conectándose por detrás.
+    fn open_app(server: &FakeServer, dir: &TempDir) -> App {
+        let (cache, saved) = dir.open("yo@ejemplo.com", 100);
+        let s = server.clone();
+        let worker = worker::spawn_with(Plan::default(), Some(cache), cache::uids_of(&saved.emails), move || async move {
+            if s.0.lock().unwrap().down { Err(BackendError("sin red".into())) } else { Ok(s) }
+        });
+        let mut app = App::connecting(account(), worker);
+        app.restore(saved);
+        app
+    }
+
+    fn loaded(app: &mut App) {
+        tick_until(app, |a| a.sync.phase == Phase::Done);
+    }
+
+    /// Un servidor con tres correos en la bandeja, que termail ya abrió una vez.
+    fn opened_once(dir: &TempDir) -> FakeServer {
+        let server = FakeServer::with(vec![email(1, Folder::Inbox, 30), email(2, Folder::Inbox, 20), email(3, Folder::Inbox, 10)]);
+        let mut app = open_app(&server, dir);
+        assert!(app.emails.is_empty() && app.splash.is_some() && !app.sync.restored, "la primera vez no hay nada guardado");
+        loaded(&mut app);
+        app.shutdown();
+        server.edit(|s| s.downloaded.clear());
+        server
+    }
+
+    #[test]
+    fn the_second_time_it_opens_with_what_it_had() {
+        let dir = TempDir::new();
+        let server = opened_once(&dir);
+        server.edit(|s| {
+            s.emails.retain(|e| e.uid != 2);
+            s.emails[0].unread = !s.emails[0].unread;
+            s.emails.push(email(4, Folder::Inbox, 1));
+        });
+        let read_before = server.0.lock().unwrap().emails[0].unread;
+
+        let mut app = open_app(&server, &dir);
+        // Antes de hablar con el servidor ya se ve todo, sin pantalla de inicio.
+        assert_eq!(uids(&app, Folder::Inbox), vec![3, 2, 1]);
+        assert!(app.splash.is_none() && app.sync.is_loading());
+        loaded(&mut app);
+        assert_eq!(uids(&app, Folder::Inbox), vec![4, 3, 1]);
+        assert_eq!(app.emails.iter().find(|e| e.uid == 1).unwrap().unread, read_before);
+        assert_eq!(server.0.lock().unwrap().downloaded, vec![4], "solo se descarga lo que falta");
+        assert_eq!(app.current().unwrap().uid, 4, "sin haber tocado nada, lo nuevo queda seleccionado");
+        app.shutdown();
+
+        let mut saved: Vec<u32> = dir.emails().iter().map(|e| e.uid).collect();
+        saved.sort();
+        assert_eq!(saved, vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn new_mail_does_not_steal_the_selection_from_someone_using_it() {
+        let dir = TempDir::new();
+        let server = opened_once(&dir);
+        server.edit(|s| s.emails.push(email(4, Folder::Inbox, 1)));
+        let mut app = open_app(&server, &dir);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.current().unwrap().uid, 2);
+        loaded(&mut app);
+        assert_eq!(app.current().unwrap().uid, 2);
+        app.shutdown();
+    }
+
+    #[test]
+    fn without_a_connection_the_saved_emails_can_be_read() {
+        let dir = TempDir::new();
+        let server = opened_once(&dir);
+        server.edit(|s| s.down = true);
+        let mut app = open_app(&server, &dir);
+        app.emails[0].partial = Some(300_000);
+        tick_until(&mut app, |a| matches!(a.sync.phase, Phase::Failed(_)));
+        assert_eq!(uids(&app, Folder::Inbox), vec![3, 2, 1]);
+        // El texto que falta no va a llegar: no se queda «descargando» para siempre.
+        assert_eq!(app.text_note(app.current().unwrap()), Some(TextNote::Failed));
+        app.shutdown();
+        assert_eq!(dir.emails().len(), 3, "y siguen guardados");
+    }
+
+    #[test]
+    fn what_you_do_is_remembered_the_next_time() {
+        let dir = TempDir::new();
+        let server = opened_once(&dir);
+        let mut app = open_app(&server, &dir);
+        // Se puede actuar antes de que termine de conectar, y salir enseguida.
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('d'));
+        app.shutdown();
+
+        assert!(server.list(Folder::Inbox).unwrap()[0].starred, "llegó al servidor");
+        let saved = dir.emails();
+        assert!(saved.iter().any(|e| e.uid == 3 && e.starred));
+        assert!(saved.iter().any(|e| e.folder == Folder::Trash && e.uid == 1002) && !saved.iter().any(|e| e.uid == 2), "{saved:?}");
+    }
+
+    #[test]
+    fn actions_never_reach_another_email_if_the_folder_was_renumbered() {
+        let dir = TempDir::new();
+        let server = opened_once(&dir);
+        // El uid 3 es ahora otro correo distinto.
+        server.edit(|s| {
+            s.renumbered += 1;
+            let mut other = email(3, Folder::Inbox, 5);
+            other.subject = "Otro correo".into();
+            other.message_id = Some("otro@x.com".into());
+            s.emails = vec![other];
+        });
+        let mut app = open_app(&server, &dir);
+        press(&mut app, KeyCode::Char('d'));
+        loaded(&mut app);
+        tick_until(&mut app, |a| a.changes.in_flight() == 0);
+        assert_eq!(server.list(Folder::Inbox).unwrap().len(), 1, "no se borró el que no era");
+        assert!(server.list(Folder::Trash).unwrap().is_empty());
+        assert_eq!(app.emails.iter().map(|e| e.subject.as_str()).collect::<Vec<_>>(), vec!["Otro correo"]);
+        app.shutdown();
+        assert_eq!(dir.emails().iter().map(|e| e.subject.clone()).collect::<Vec<_>>(), vec!["Otro correo"]);
     }
 }

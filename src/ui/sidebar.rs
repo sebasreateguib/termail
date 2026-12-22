@@ -104,7 +104,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
 
     // Cómo va la sincronización y cuánto hay cargado, abajo del todo.
     let (icon, color, status) = match &app.sync.phase {
-        Phase::Loading => ("⟳ ", ACCENT, "Downloading…"),
+        Phase::Loading => ("⟳ ", ACCENT, if app.sync.restored { "Updating…" } else { "Downloading…" }),
         Phase::Failed(_) => ("✗ ", RED, "Offline"),
         Phase::Done if app.sync.trouble.is_some() => ("✗ ", YELLOW, "Offline"),
         Phase::Done if app.changes.in_flight() > 0 => ("⟳ ", ACCENT, "Saving changes…"),

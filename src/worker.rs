@@ -16,7 +16,7 @@
 //! llegar un [`Event::Folder`] la interfaz aún espera la respuesta a un cambio, es que
 //! esa foto de la carpeta se hizo antes del cambio.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::mpsc;
 use std::thread;
@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::backend::{BackendError, MailBackend, Mark, MessageState, Outgoing, Overview, Text, set_tabs};
+use crate::backend::{BackendError, MailBackend, Mark, MessageState, Outgoing, Overview, Source, Text, set_tabs};
+use crate::cache::Cache;
 use crate::model::{Account, Email, Folder};
 
 #[derive(Debug)]
@@ -38,6 +39,33 @@ pub enum Request {
     Change { id: u64, change: Change },
     /// Mirar ya qué cambió en el servidor. Responde con [`Event::Synced`] o [`Event::SyncFailed`].
     Refresh,
+}
+
+impl Request {
+    /// ¿Se refiere a algún mensaje de esta carpeta por su uid?
+    fn uses(&self, f: Folder) -> bool {
+        match self {
+            Request::FullText { folder, .. } | Request::Attachment { folder, .. } => *folder == f,
+            Request::Change { change, .. } => match change {
+                Change::Mark { folder, .. } | Change::Move { from: folder, .. } => *folder == f,
+                Change::Send(m) | Change::SaveDraft(m) => {
+                    (f == Folder::Drafts && m.replaces_draft.is_some()) || m.attachments.iter().any(|a| matches!(a.source, Source::Part { folder, .. } if folder == f))
+                }
+                Change::DeleteDraft { .. } => f == Folder::Drafts,
+            },
+            Request::Refresh => false,
+        }
+    }
+
+    /// La respuesta si no se puede atender.
+    fn failed(self, why: &str) -> Option<Event> {
+        match self {
+            Request::FullText { folder, uid } => Some(Event::FullText { folder, uid, result: Err(why.into()) }),
+            Request::Attachment { id, .. } => Some(Event::Attachment { id, result: Err(why.into()) }),
+            Request::Change { id, .. } => Some(Event::Changed { id, result: Err(why.into()) }),
+            Request::Refresh => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +136,11 @@ fn retry_delay(failures: u32) -> Duration {
 }
 
 impl Plan {
+    /// Cuántos correos de cada carpeta o pestaña se guardan de una vez para otra.
+    pub fn keep(&self) -> u32 {
+        self.inbox_limit / 2
+    }
+
     /// (cuántos cargar en total, de cuántos en cuántos)
     fn for_folder(&self, folder: Folder) -> (u32, u32) {
         if folder == Folder::Inbox { (self.inbox_limit, self.inbox_chunk) } else { (self.other_limit, self.other_limit) }
@@ -146,7 +179,20 @@ impl Worker {
 
 /// Arranca el hilo. `connect` se ejecuta dentro de él, así que abrir la sesión
 /// (que puede tardar) tampoco bloquea la interfaz.
+///
+/// Sin caché: es lo que usan las pruebas y las capturas.
 pub fn spawn<B, Fut, F>(plan: Plan, connect: F) -> Worker
+where
+    B: MailBackend + 'static,
+    Fut: Future<Output = crate::backend::Result<B>>,
+    F: FnOnce() -> Fut + Send + 'static,
+{
+    spawn_with(plan, None, HashMap::new(), connect)
+}
+
+/// Como [`spawn`], con los correos que ya había en el equipo: `known` son los que la
+/// interfaz tiene desde el principio, y `cache` es donde se guardan los cambios.
+pub fn spawn_with<B, Fut, F>(plan: Plan, cache: Option<Cache>, known: HashMap<Folder, HashSet<u32>>, connect: F) -> Worker
 where
     B: MailBackend + 'static,
     Fut: Future<Output = crate::backend::Result<B>>,
@@ -158,7 +204,22 @@ where
         .name("termail-worker".into())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime de tokio");
-            runtime.block_on(run(plan, connect, request_rx, event_tx));
+            let mut ch = Channel {
+                events: event_tx,
+                requests: request_rx,
+                queue: VecDeque::new(),
+                closed: false,
+                validity: cache.as_ref().map(Cache::validities).unwrap_or_default(),
+                unchecked: known.keys().copied().collect(),
+                known,
+                cache,
+                inbox_total: 0,
+                refresh: false,
+            };
+            runtime.block_on(run(plan, connect, &mut ch));
+            // Se cierra el archivo antes de decir que se terminó.
+            ch.cache = None;
+            ch.send(Event::Closed);
         })
         .expect("hilo del worker");
     Worker { requests: request_tx, events: event_rx }
@@ -167,6 +228,16 @@ where
 struct Channel {
     events: mpsc::Sender<Event>,
     requests: UnboundedReceiver<Request>,
+    /// Lo que pidió la interfaz y aún no se puede atender, en orden.
+    queue: VecDeque<Request>,
+    /// La interfaz ya no va a pedir nada más.
+    closed: bool,
+    cache: Option<Cache>,
+    /// Con qué UIDVALIDITY valen los uid de cada carpeta.
+    validity: HashMap<Folder, u32>,
+    /// Carpetas cuyos uid vienen de la caché y aún no se sabe si siguen valiendo. Hasta
+    /// saberlo no se atiende nada de ellas: podría tocarse otro correo.
+    unchecked: HashSet<Folder>,
     /// Los uid de cada carpeta que ya tiene la interfaz: no hay que descargarlos otra vez.
     known: HashMap<Folder, HashSet<u32>>,
     /// Cuántos correos tenía la bandeja la última vez que se mandaron las cifras.
@@ -185,17 +256,45 @@ impl Channel {
     async fn serve_pending<B: MailBackend>(&mut self, backend: &B) -> bool {
         loop {
             match self.requests.try_recv() {
-                Ok(request) => self.serve(backend, request).await,
-                Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Disconnected) => return false,
+                Ok(request) => self.queue.push_back(request),
+                Err(e) => {
+                    self.closed |= e == TryRecvError::Disconnected;
+                    // En orden: lo que espera por una carpeta hace esperar a lo de detrás.
+                    let Some(next) = self.queue.pop_front_if(|r| !self.unchecked.iter().any(|&f| r.uses(f))) else { break };
+                    self.serve(backend, next).await;
+                }
             }
         }
+        // Si la interfaz se fue, antes de irse se hace lo que dejó pedido.
+        !(self.closed && self.queue.is_empty())
+    }
+
+    /// Los uid que se tenían de una carpeta ya no valen (o la carpeta ya no existe): la
+    /// interfaz los quita y no se hace nada de lo que hubiera pedido sobre ellos.
+    fn forget(&mut self, folder: Folder) {
+        while let Ok(request) = self.requests.try_recv() {
+            self.queue.push_back(request);
+        }
+        for request in std::mem::take(&mut self.queue) {
+            if request.uses(folder) {
+                if let Some(answer) = request.failed("the folder changed on the server") {
+                    self.send(answer);
+                }
+            } else {
+                self.queue.push_back(request);
+            }
+        }
+        let gone = self.known.remove(&folder).unwrap_or_default();
+        self.send(Event::Folder { folder, messages: vec![], gone });
     }
 
     async fn serve<B: MailBackend>(&mut self, backend: &B, request: Request) {
         match request {
             Request::FullText { folder, uid } => {
                 let result = backend.full_text(folder, uid).await.map_err(|e| e.to_string());
+                if let (Ok(text), Some(cache)) = (&result, &mut self.cache) {
+                    cache.set_text(folder, uid, &text.body, &text.preview);
+                }
                 self.send(Event::FullText { folder, uid, result });
             }
             Request::Attachment { id, folder, uid, part } => {
@@ -204,7 +303,12 @@ impl Channel {
             }
             Request::Change { id, change } => {
                 let result = match change {
-                    Change::Mark { folder, uids, mark, on } => backend.set_mark(folder, &uids, mark, on).await.map(|()| vec![]),
+                    Change::Mark { folder, uids, mark, on } => backend.set_mark(folder, &uids, mark, on).await.map(|()| {
+                        if let Some(cache) = &mut self.cache {
+                            cache.set_mark(folder, &uids, mark, on);
+                        }
+                        vec![]
+                    }),
                     Change::Move { from, uids, to } => {
                         let moved = backend.move_to(from, &uids, to).await;
                         if let Ok(pairs) = &moved
@@ -212,6 +316,12 @@ impl Channel {
                         {
                             // La interfaz ya tiene el correo: solo cambió de sitio.
                             self.known.entry(to).or_default().extend(pairs.iter().map(|&(_, new)| new));
+                            if let Some(cache) = &mut self.cache {
+                                // De una carpeta que no se revisa no se guarda nada: nadie
+                                // se enteraría si cambia.
+                                let kept = if self.validity.contains_key(&to) { pairs.as_slice() } else { &[] };
+                                cache.move_to(from, &uids, to, kept);
+                            }
                         }
                         moved
                     }
@@ -226,37 +336,34 @@ impl Channel {
     }
 }
 
-async fn run<B, Fut, F>(plan: Plan, connect: F, requests: UnboundedReceiver<Request>, events: mpsc::Sender<Event>)
+async fn run<B, Fut, F>(plan: Plan, connect: F, ch: &mut Channel)
 where
     B: MailBackend,
     Fut: Future<Output = crate::backend::Result<B>>,
     F: FnOnce() -> Fut,
 {
-    let mut ch = Channel { events, requests, known: HashMap::new(), inbox_total: 0, refresh: false };
     ch.send(Event::Status("Connecting…".into()));
     let backend = match connect().await {
         Ok(b) => b,
         Err(e) => {
             ch.send(Event::Failed(e.to_string()));
-            ch.send(Event::Closed);
             return;
         }
     };
 
     let loaded = async {
         ch.send(Event::Ready { account: backend.account().await? });
-        sync(&plan, &backend, &mut ch, true).await
+        sync(&plan, &backend, ch, true).await
     };
     match loaded.await {
         Ok(true) => {
             ch.send(Event::Done);
-            keep_in_sync(&plan, &backend, &mut ch).await;
+            keep_in_sync(&plan, &backend, ch).await;
         }
         Ok(false) => {} // la interfaz se fue a mitad de la carga
         Err(e) => ch.send(Event::Failed(e.to_string())),
     }
     backend.close().await;
-    ch.send(Event::Closed);
 }
 
 /// Con todo cargado: atiende peticiones y mantiene la interfaz al día hasta que se cierre.
@@ -302,15 +409,43 @@ async fn keep_in_sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel
 /// correos que faltan. La primera vez (`first`) faltan todos: es la carga inicial.
 /// `Ok(false)` si la interfaz se fue antes de terminar.
 async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first: bool) -> Result<bool, BackendError> {
-    for folder in backend.folders().await? {
+    let folders = backend.folders().await?;
+    let vanished: Vec<Folder> = ch.unchecked.iter().filter(|f| !folders.contains(f)).copied().collect();
+    for folder in vanished {
+        ch.forget(folder);
+        ch.unchecked.remove(&folder);
+        if let Some(cache) = &mut ch.cache {
+            cache.forget_folder(folder);
+        }
+    }
+    for folder in folders {
+        let mut known: Vec<u32> = ch.known.get(&folder).into_iter().flatten().copied().collect();
         if first {
-            ch.send(Event::Status(format!("Downloading {}…", folder.name())));
+            ch.send(Event::Status(format!("{} {}…", if known.is_empty() { "Downloading" } else { "Updating" }, folder.name())));
         }
         let (limit, chunk) = plan.for_folder(folder);
-        let known: Vec<u32> = ch.known.get(&folder).into_iter().flatten().copied().collect();
-        let state = backend.state(folder, limit, &known).await?;
+        let mut state = backend.state(folder, limit, &known).await?;
+        let before = ch.validity.insert(folder, state.validity);
+        if before != Some(state.validity) {
+            // Si es la primera vez que se ve la carpeta, no hay nada que olvidar.
+            let renumbered = before.is_some();
+            if let Some(cache) = &mut ch.cache {
+                cache.set_validity(folder, state.validity, renumbered);
+            }
+            if renumbered {
+                ch.forget(folder);
+                known.clear();
+                state = backend.state(folder, limit, &[]).await?;
+            }
+        }
+        ch.unchecked.remove(&folder);
         let there: HashSet<u32> = state.messages.iter().map(|m| m.uid).collect();
         let gone: HashSet<u32> = known.iter().copied().filter(|u| !there.contains(u)).collect();
+
+        if let Some(cache) = &mut ch.cache {
+            cache.remove(folder, gone.iter().copied());
+            cache.update(folder, &state.messages);
+        }
 
         let ours = ch.known.entry(folder).or_default();
         ours.retain(|u| there.contains(u));
@@ -328,6 +463,9 @@ async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first:
             let uids: Vec<u32> = now.iter().map(|m| m.uid).collect();
             let mut emails = if uids.is_empty() { vec![] } else { backend.emails_by_uid(folder, &uids).await? };
             set_tabs(&mut emails, now);
+            if let Some(cache) = &mut ch.cache {
+                cache.add(&emails);
+            }
             ch.known.entry(folder).or_default().extend(uids);
             // La primera vez se manda aunque venga vacío: la interfaz espera ese aviso.
             if first || !now.is_empty() {
@@ -335,7 +473,11 @@ async fn sync<B: MailBackend>(plan: &Plan, backend: &B, ch: &mut Channel, first:
             }
             // Con el primer trozo la interfaz ya puede salir; las cifras llegan después.
             if std::mem::take(&mut overview_due) {
-                ch.send(Event::Overview(backend.overview().await?));
+                let overview = backend.overview().await?;
+                if let Some(cache) = &mut ch.cache {
+                    cache.set_figures(overview.now.date(), &overview.activity, overview.total_mails);
+                }
+                ch.send(Event::Overview(overview));
                 ch.inbox_total = state.total;
             }
             if !ch.serve_pending(backend).await {

@@ -494,7 +494,7 @@ impl MailBackend for MockBackend {
         let total = all.len() as u32;
         all.sort_by_key(|e| std::cmp::Reverse(e.uid));
         let messages = all.iter().take(limit as usize).map(|e| MessageState { uid: e.uid, unread: e.unread, starred: e.starred, tab: e.tab }).collect();
-        Ok(FolderState { messages, total })
+        Ok(FolderState { messages, total, validity: 1 })
     }
 
     async fn emails_by_uid(&self, folder: Folder, uids: &[u32]) -> Result<Vec<Email>> {

@@ -65,6 +65,12 @@ pub fn run(args: &[String]) -> io::Result<()> {
 }
 
 pub fn logout() -> io::Result<()> {
+    // Primero los correos: si algo falla, que no queden en el equipo sin sesión.
+    match crate::cache::erase_default() {
+        Ok(true) => println!("✓ Deleted the emails saved on this computer"),
+        Ok(false) => {}
+        Err(e) => fail(format!("couldn't delete the emails saved on this computer: {e}")),
+    }
     match credentials::forget_default() {
         Ok(Some(address)) => println!("✓ Signed out: the password for {address} was removed from the keychain"),
         Ok(None) => println!("You weren't signed in"),

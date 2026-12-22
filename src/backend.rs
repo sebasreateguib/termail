@@ -134,6 +134,9 @@ pub struct FolderState {
     pub messages: Vec<MessageState>,
     /// Cuántos correos hay en total en la carpeta.
     pub total: u32,
+    /// El UIDVALIDITY de la carpeta (0 si no se sabe). Si cambia, los uid de antes ya no
+    /// valen: el servidor la numeró de nuevo.
+    pub validity: u32,
 }
 
 #[derive(Debug)]
